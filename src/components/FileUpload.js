@@ -20,8 +20,8 @@ const FileUpload = ({ onDataReady }) => {
       const fileName = file.name.toLowerCase();
       
       // Allow structured formats
-      if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || 
-          fileName.endsWith('.npy') ||
+      if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') ||
+          fileName.endsWith('.npy') || fileName.endsWith('.mat') ||
           fileName.endsWith('.tif') || fileName.endsWith('.tiff')) {
         return true;
       }
@@ -44,7 +44,7 @@ const FileUpload = ({ onDataReady }) => {
     if (validFiles.length !== files.length) {
       const rejectedFiles = files.filter(file => !validFiles.includes(file));
       const rejectedNames = rejectedFiles.map(f => f.name).join(', ');
-      alert(`Some files were not accepted: ${rejectedNames}\n\nAllowed files:\n- Structured: .h5, .hdf5, .npy\n- GeoTIFF: .tif, .tiff\n- ENVI: .hdr (header), .bsq/.bil/.bip (binary), or no extension (binary)`);
+      alert(`Some files were not accepted: ${rejectedNames}\n\nAllowed files:\n- Structured: .h5, .hdf5, .npy, .mat\n- GeoTIFF: .tif, .tiff\n- ENVI: .hdr (header), .bsq/.bil/.bip (binary), or no extension (binary)`);
     }
     
     if (validFiles.length > 0) {
@@ -71,11 +71,14 @@ const FileUpload = ({ onDataReady }) => {
 
       // Check for structured files that need dataset selection
       
-      const npyFiles = [...files].filter(file => 
+      const npyFiles = [...files].filter(file =>
         file.name.toLowerCase().endsWith('.npy'));
 
+      const matFiles = [...files].filter(file =>
+        file.name.toLowerCase().endsWith('.mat'));
+
       // Route structured files automatically to StructuredFileUpload
-      if (h5Files.length > 0 || npyFiles.length > 0) {
+      if (h5Files.length > 0 || npyFiles.length > 0 || matFiles.length > 0) {
         console.log('Structured files detected - using structured upload mode');
         setStructuredFile(files[0]);
         setProcessing(false);
@@ -359,6 +362,7 @@ const FileUpload = ({ onDataReady }) => {
     const lowerName = fileName.toLowerCase();
     if (lowerName.endsWith('.h5') || lowerName.endsWith('.hdf5')) return 'hdf5';
     if (lowerName.endsWith('.npy')) return 'numpy';
+    if (lowerName.endsWith('.mat')) return 'matlab';
     return 'unknown';
   };
 

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { parseHDF5Structure, loadHDF5Dataset } from '../utils/parseHDF5Structure.js';
 import { parseHDF5StructureFromHeader, loadHDF5DatasetOnDemand, parseHDF5Bands, extractHDF5PixelSpectrum } from '../utils/hdf5HeaderParser.js';
 import { parseNpyStructure, loadNpyVariable } from '../utils/parseNPY.js';
+import { parseMatStructure, loadMatVariable } from '../utils/parseMAT.js';
 import { processStructuredData } from '../utils/processStructuredData.js';
 import FileStructureTree from './FileStructureTree.js';
 
@@ -50,12 +51,15 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
       let structure;
       const fileName = file.name.toLowerCase();
 
-      if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || fileName.endsWith('.npy')) {
+      if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || fileName.endsWith('.npy') || fileName.endsWith('.mat')) {
         console.log('Processing structured file:', fileName);
-        
+
         if (fileName.endsWith('.npy')) {
           console.log('Processing NumPy file');
           structure = await parseNpyStructure(file);
+        } else if (fileName.endsWith('.mat')) {
+          console.log('Processing MATLAB .mat file');
+          structure = await parseMatStructure(file);
         } else if (useHeaderOnly) {
           console.log('Using header-only parsing (instant for any file size)');
           structure = await parseHDF5StructureFromHeader(file);
@@ -63,7 +67,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
           structure = await parseHDF5Structure(file);
         }
       } else {
-        throw new Error('Unsupported file format. Please select a HDF5 (.h5) or NumPy (.npy) file.');
+        throw new Error('Unsupported file format. Please select a HDF5 (.h5), NumPy (.npy), or MATLAB (.mat) file.');
       }
 
       setFileStructure(structure);
@@ -139,21 +143,39 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
       if (fileName.endsWith('.npy')) {
         // Load NumPy datasets
         console.log('Loading NumPy datasets');
-        
+
         const wavelengthResult = await loadNpyVariable(selectedFile, selectedWavelength);
         const reflectanceResult = await loadNpyVariable(selectedFile, selectedReflectance);
-        
+
         wavelengthData = {
           values: Array.from(wavelengthResult.data),
           attributes: wavelengthResult.attributes
         };
-        
+
         reflectanceData = {
           data: reflectanceResult.data,
           shape: reflectanceResult.shape,
           attributes: reflectanceResult.attributes
         };
-        
+
+      } else if (fileName.endsWith('.mat')) {
+        // Load MATLAB .mat datasets
+        console.log('Loading MATLAB .mat datasets');
+
+        const wavelengthResult  = await loadMatVariable(selectedFile, selectedWavelength);
+        const reflectanceResult = await loadMatVariable(selectedFile, selectedReflectance);
+
+        wavelengthData = {
+          values:     Array.from(wavelengthResult.data),
+          attributes: wavelengthResult.attributes,
+        };
+
+        reflectanceData = {
+          data:       reflectanceResult.data,
+          shape:      reflectanceResult.shape,
+          attributes: reflectanceResult.attributes,
+        };
+
       } else if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5')) {
         // Load HDF5 datasets with H5Web or selective reading for large files
         const fileSizeGB = selectedFile.size / (1024 * 1024 * 1024);
@@ -198,6 +220,12 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
       if (fileName.endsWith('.npy') && fileStructure.npyMetadata) {
         metadata.npyMetadata = fileStructure.npyMetadata;
         metadata.isNpyFile = true;
+      }
+
+      // Add MAT-specific metadata for on-demand spectrum extraction
+      if (fileName.endsWith('.mat') && fileStructure.matMetadata) {
+        metadata.matMetadata = fileStructure.matMetadata;
+        metadata.isMatFile = true;
       }
 
       // Process the structured data for the existing pipeline
@@ -281,7 +309,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
         <div className="border-2 border-dashed border-gray-300 rounded-lg p-6">
           <input
             type="file"
-            accept=".h5,.hdf5,.npy"
+            accept=".h5,.hdf5,.npy,.mat"
             onChange={(e) => handleFileSelect(e.target.files[0])}
             className="hidden"
             id="structured-file-input"
@@ -293,7 +321,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
             <div className="text-4xl mb-2">📁</div>
             <div className="text-lg font-medium">Select structured data file</div>
             <div className="text-sm text-gray-500">
-              Supported formats: .h5, .hdf5, .npy
+              Supported formats: .h5, .hdf5, .npy, .mat
             </div>
           </label>
         </div>
