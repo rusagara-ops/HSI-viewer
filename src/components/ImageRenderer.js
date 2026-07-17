@@ -3,6 +3,7 @@ import { parseSpecificBands, extractPixelSpectrum } from '../utils/parseHyperspe
 import { parseGeoTIFFBands, extractGeoTIFFPixelSpectrum } from '../utils/parseGeoTIFF';
 import { parseHDF5Bands, extractHDF5PixelSpectrum } from '../utils/parseHDF5';
 import { loadStructuredBands, extractStructuredPixelSpectrum } from '../utils/processStructuredData';
+import { loadMatSpecificBands, extractMatPixelSpectrum } from '../utils/parseMAT';
 import { isValidPixelValue } from '../utils/dataValidation';
 import { useSharedSpectral } from '../utils/sharedSpectralContent';
 
@@ -53,6 +54,8 @@ const ImageRenderer = ({
   const overlayCanvasRef = useRef(null);
   const containerRef = useRef(null);
   const svgRef = useRef(null);
+  const spectralGraphRef = useRef(null);
+  const graphDragRef = useRef(null);
 
   // Check if we're using band numbers instead of wavelengths - MOVE THIS UP EARLY
   const usingBandNumbers = metadata?.usingBandNumbers === true || (!metadata?.hasRealWavelengths && !metadata?.wavelengthValues);
@@ -68,10 +71,73 @@ const ImageRenderer = ({
   const sharedContext = useSharedSpectral();
   const [localSpectralData, setLocalSpectralData] = useState([]);
   const [localShowSpectral, setLocalShowSpectral] = useState(false);
+  const [spectralGraphSize, setSpectralGraphSize] = useState({ width: 520, height: 520 });
+  const [spectralGraphPosition, setSpectralGraphPosition] = useState(null);
+  const [isGraphDragging, setIsGraphDragging] = useState(false);
 
   const spectralDataArray = enableSharedSpectral ? sharedContext.sharedSpectralData : localSpectralData;
   const showSpectralGraph = enableSharedSpectral ? sharedContext.showSharedSpectralGraph : localShowSpectral;
   const setShowSpectralGraph = enableSharedSpectral ? sharedContext.setShowSharedSpectralGraph : setLocalShowSpectral;
+
+  const startSpectralGraphDrag = useCallback((event) => {
+    if (event.button !== 0 || event.target.closest('button, input, textarea, select')) return;
+    const rect = spectralGraphRef.current?.getBoundingClientRect();
+    if (!rect) return;
+
+    graphDragRef.current = {
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top
+    };
+    setSpectralGraphPosition({ x: rect.left, y: rect.top });
+    setIsGraphDragging(true);
+    event.preventDefault();
+  }, []);
+
+  useEffect(() => {
+    if (!isGraphDragging) return undefined;
+
+    const handleMouseMove = (event) => {
+      const drag = graphDragRef.current;
+      if (!drag) return;
+      const maxX = Math.max(0, window.innerWidth - spectralGraphSize.width);
+      const maxY = Math.max(0, window.innerHeight - 48);
+      setSpectralGraphPosition({
+        x: Math.max(0, Math.min(maxX, event.clientX - drag.offsetX)),
+        y: Math.max(0, Math.min(maxY, event.clientY - drag.offsetY))
+      });
+    };
+    const handleMouseUp = () => {
+      graphDragRef.current = null;
+      setIsGraphDragging(false);
+    };
+
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    document.body.style.userSelect = 'none';
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.userSelect = '';
+    };
+  }, [isGraphDragging, spectralGraphSize.width]);
+
+  useEffect(() => {
+    const element = spectralGraphRef.current;
+    if (!element || !showSpectralGraph || typeof ResizeObserver === 'undefined') return undefined;
+
+    const observer = new ResizeObserver(() => {
+      const rect = element.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      setSpectralGraphSize(previous =>
+        previous.width === width && previous.height === height
+          ? previous
+          : { width, height }
+      );
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [showSpectralGraph]);
 
   // Initialize bands from metadata or loadedBands
   const [bands, setBands] = useState(() => {
@@ -216,8 +282,11 @@ const ImageRenderer = ({
       console.log('Loading new bands:', newBandNumbers);
 
       let newBandData;
-      // Check for structured data first (HDF5/NetCDF files processed through structured upload)
-      if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
+      // MATLAB Level-5 uses column-major layout — must not use C-order structured path
+      if ((fileType === 'matlab' || metadata.isMatFile) && metadata.matVarInfo) {
+        console.log('Using MATLAB parser for band change');
+        newBandData = await loadMatSpecificBands(dataFile, metadata.matVarInfo, newBandNumbers);
+      } else if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
         console.log('Using structured data parser for band change');
         newBandData = await loadStructuredBands(reflectanceData, metadata, newBandNumbers);
       } else if (fileType === 'geotiff') {
@@ -497,8 +566,9 @@ const ImageRenderer = ({
       console.log(`Extracting spectrum for pixel (${x}, ${y})`);
       
       let pixelSpectrum;
-      // Check for structured data first (HDF5/NetCDF files processed through structured upload)
-      if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
+      if ((fileType === 'matlab' || metadata.isMatFile) && metadata.matVarInfo) {
+        pixelSpectrum = await extractMatPixelSpectrum(dataFile, metadata.matVarInfo, x, y, wavelengthData);
+      } else if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
         pixelSpectrum = await extractStructuredPixelSpectrum(reflectanceData, metadata, wavelengthData, x, y);
       } else if (fileType === 'geotiff') {
         pixelSpectrum = await extractGeoTIFFPixelSpectrum(dataFile, metadata, x, y);
@@ -986,8 +1056,8 @@ const ImageRenderer = ({
       bandPositions.blue = (bands.blue - 1) / (metadata.bands - 1);
     }
 
-    const chartWidth = 480;
-    const chartHeight = 260;
+    const chartWidth = Math.max(360, spectralGraphSize.width - 40);
+    const chartHeight = Math.max(220, spectralGraphSize.height - 260);
     const paddingX = 50;
     const paddingY = 30;
     const graphWidth = chartWidth - (paddingX * 2);
@@ -1347,9 +1417,29 @@ const ImageRenderer = ({
     };
 
     return (
-      <div className="spectral-graph fixed bg-white border border-gray-200 shadow-xl rounded-lg overflow-hidden" style={{ left: '20px', bottom: '20px', zIndex: 1000, width: '520px', minWidth: 'fit-content' }}>
+      <div
+        ref={spectralGraphRef}
+        className="spectral-graph fixed bg-white border border-gray-200 shadow-xl rounded-lg overflow-auto"
+        style={{
+          left: spectralGraphPosition ? `${spectralGraphPosition.x}px` : '20px',
+          top: spectralGraphPosition ? `${spectralGraphPosition.y}px` : undefined,
+          bottom: spectralGraphPosition ? undefined : '20px',
+          zIndex: 1000,
+          width: `${spectralGraphSize.width}px`,
+          height: `${spectralGraphSize.height}px`,
+          minWidth: '400px',
+          minHeight: '360px',
+          maxWidth: '95vw',
+          maxHeight: '90vh',
+          resize: 'both'
+        }}
+      >
         {/* Header */}
-        <div className="bg-gray-50 border-b border-gray-200 px-3 py-2">
+        <div
+          className={`bg-gray-50 border-b border-gray-200 px-3 py-2 cursor-move ${isGraphDragging ? 'bg-blue-50' : ''}`}
+          onMouseDown={startSpectralGraphDrag}
+          title="Drag to move; use the bottom-right corner to resize"
+        >
           <div className="flex items-center justify-between">
             <div className="flex items-center space-x-2">
               <h3 className="text-sm font-medium text-gray-900">
@@ -1675,7 +1765,7 @@ const ImageRenderer = ({
         )}
       </div>
     );
-  }, [filteredSpectralDataArray, shouldShowSpectralGraph, metadata, bands, hoveredPoint, cursorPosition, editingIndex, editingName, enableSharedSpectral, sharedContext, clearAllSpectra, setShowSpectralGraph, usingBandNumbers]);
+  }, [filteredSpectralDataArray, shouldShowSpectralGraph, metadata, bands, hoveredPoint, cursorPosition, editingIndex, editingName, enableSharedSpectral, sharedContext, clearAllSpectra, setShowSpectralGraph, usingBandNumbers, spectralGraphSize, spectralGraphPosition, isGraphDragging, startSpectralGraphDrag]);
 
   return (
     <div className="relative">

@@ -153,68 +153,99 @@ async function readFileBytes(file, start, length) {
   return await slice.arrayBuffer();
 }
 
+// ENVI data type → bytes per sample
+// 1=byte, 2=int16, 3=int32, 4=float32, 5=float64, 12=uint16, 13=uint32, 14=int64, 15=uint64
+export function getEnviBytesPerSample(dataType) {
+  const bytesMap = {
+    1: 1,
+    2: 2,
+    3: 4,
+    4: 4,
+    5: 8,
+    12: 2,
+    13: 4,
+    14: 8,
+    15: 8
+  };
+  return bytesMap[dataType] || 2;
+}
+
+function getEnviTypedArrayConstructor(dataType) {
+  switch (dataType) {
+    case 1: return Uint8Array;
+    case 2: return Int16Array;
+    case 3: return Int32Array;
+    case 4: return Float32Array;
+    case 5: return Float64Array;
+    case 12: return Uint16Array;
+    case 13: return Uint32Array;
+    case 14: return BigInt64Array;
+    case 15: return BigUint64Array;
+    default:
+      console.warn(`Unsupported ENVI data type: ${dataType}, defaulting to Uint16Array`);
+      return Uint16Array;
+  }
+}
+
+function swapEndianInPlace(u8, bytesPerSample) {
+  if (bytesPerSample <= 1) return;
+  for (let i = 0; i < u8.length; i += bytesPerSample) {
+    let left = i;
+    let right = i + bytesPerSample - 1;
+    while (left < right) {
+      const tmp = u8[left];
+      u8[left] = u8[right];
+      u8[right] = tmp;
+      left += 1;
+      right -= 1;
+    }
+  }
+}
+
 // Helper function to handle endianness when creating typed arrays
 function createEndianAwareTypedArray(buffer, isBigEndian, dataType = 12) {
-  let typedArray;
-  
-  // Create the appropriate typed array based on data type
-  if (dataType === 2) {
-    // 16-bit signed integer
-    typedArray = new Int16Array(buffer);
-  } else if (dataType === 12) {
-    // 16-bit unsigned integer  
-    typedArray = new Uint16Array(buffer);
-  } else {
-    console.warn(`Unsupported data type: ${dataType}, defaulting to Uint16Array`);
-    typedArray = new Uint16Array(buffer);
-  }
-  
-  // Handle byte swapping for big-endian data
-  if (isBigEndian) {
-    const u8 = new Uint8Array(buffer);
-    const swappedBuffer = new ArrayBuffer(buffer.byteLength);
-    const swappedU8 = new Uint8Array(swappedBuffer);
+  const TypedArray = getEnviTypedArrayConstructor(dataType);
+  const bytesPerSample = getEnviBytesPerSample(dataType);
 
-    // Swap bytes for each 16-bit value
-    for (let i = 0; i < u8.length; i += 2) {
-      if (i + 1 < u8.length) {
-        swappedU8[i] = u8[i + 1];
-        swappedU8[i + 1] = u8[i];
-      } else {
-        swappedU8[i] = u8[i];
-      }
-    }
-
-    // Create typed array from swapped buffer
-    if (dataType === 2) {
-      return new Int16Array(swappedBuffer);
-    } else {
-      return new Uint16Array(swappedBuffer);
-    }
+  if (isBigEndian && bytesPerSample > 1) {
+    const swappedBuffer = buffer.slice(0);
+    swapEndianInPlace(new Uint8Array(swappedBuffer), bytesPerSample);
+    return new TypedArray(swappedBuffer);
   }
 
-  return typedArray;
+  return new TypedArray(buffer);
 }
+
 // Calculate byte offset for a specific band/line/sample
 function calculateOffset(band, line, sample, metadata) {
-  const { samples, lines, bands, interleave } = metadata;
+  const { samples, lines, bands, interleave, dataType } = metadata;
   const bandIndex = band - 1; // Convert to 0-based indexing
   const totalPixels = samples * lines;
+  const bytesPerSample = getEnviBytesPerSample(dataType);
+  const headerOffset = metadata.headerOffset || 0;
 
+  let elementOffset;
   switch (interleave.toLowerCase()) {
     case 'bil': // Band Interleaved by Line
-      return ((line * samples * bands) + (bandIndex * samples) + sample) * 2; // *2 for 16-bit
+      elementOffset = (line * samples * bands) + (bandIndex * samples) + sample;
+      break;
     case 'bip': // Band Interleaved by Pixel
-      return ((line * samples * bands) + (sample * bands) + bandIndex) * 2;
+      elementOffset = (line * samples * bands) + (sample * bands) + bandIndex;
+      break;
     case 'bsq': // Band Sequential (default)
     default:
-      return ((bandIndex * totalPixels) + (line * samples) + sample) * 2;
+      elementOffset = (bandIndex * totalPixels) + (line * samples) + sample;
+      break;
   }
+  return headerOffset + elementOffset * bytesPerSample;
 }
 
 // Load only specific bands from the hyperspectral data file using streaming reads
 export async function parseSpecificBands(dataFile, metadata, bandNumbers) {
-  const { samples, lines, bands, interleave, isBigEndian } = metadata;
+  const { samples, lines, bands, interleave, isBigEndian, dataType } = metadata;
+  const bytesPerSample = getEnviBytesPerSample(dataType);
+  const headerOffset = metadata.headerOffset || 0;
+  const TypedArray = getEnviTypedArrayConstructor(dataType);
 
   // Validate band numbers
   const validBandNumbers = bandNumbers.map(band =>
@@ -227,8 +258,7 @@ export async function parseSpecificBands(dataFile, metadata, bandNumbers) {
   // For BSQ format, we can read entire bands efficiently
 if (interleave.toLowerCase() === 'bsq') {
   const totalPixels = samples * lines;
-  const bytesPerPixel = 2; // 16-bit
-  const bandSizeBytes = totalPixels * bytesPerPixel;
+  const bandSizeBytes = totalPixels * bytesPerSample;
   
   // Pre-allocate all band arrays
   for (let i = 0; i < validBandNumbers.length; i++) {
@@ -238,12 +268,12 @@ if (interleave.toLowerCase() === 'bsq') {
   // Read all bands in parallel for maximum speed
   const readPromises = validBandNumbers.map(async (bandNumber, i) => {
     const bandIndex = bandNumber - 1;
-    const bandStartByte = bandIndex * bandSizeBytes;
+    const bandStartByte = headerOffset + bandIndex * bandSizeBytes;
 
     try {
       // Read entire band in one operation
       const bandBuffer = await readFileBytes(dataFile, bandStartByte, bandSizeBytes);
-      const rawBandData = createEndianAwareTypedArray(bandBuffer, isBigEndian, metadata.dataType);
+      const rawBandData = createEndianAwareTypedArray(bandBuffer, isBigEndian, dataType);
 
       // Fast line assignment using subarray views (zero-copy)
       for (let line = 0; line < lines; line++) {
@@ -273,13 +303,13 @@ if (interleave.toLowerCase() === 'bsq') {
         const bandIndex = bandNumber - 1;
 
         // Calculate position for this band in this line
-        const lineStartByte = line * samples * bands * 2;
-        const bandStartByte = lineStartByte + (bandIndex * samples * 2);
-        const bandLineSizeBytes = samples * 2;
+        const lineStartByte = headerOffset + line * samples * bands * bytesPerSample;
+        const bandStartByte = lineStartByte + (bandIndex * samples * bytesPerSample);
+        const bandLineSizeBytes = samples * bytesPerSample;
 
         // Read this band's data for this line
         const lineBuffer = await readFileBytes(dataFile, bandStartByte, bandLineSizeBytes);
-        const rawLineData = createEndianAwareTypedArray(lineBuffer, isBigEndian);
+        const rawLineData = createEndianAwareTypedArray(lineBuffer, isBigEndian, dataType);
 
         bandData[i][line] = rawLineData;
       }
@@ -293,16 +323,15 @@ else {
   console.log(`🚀 BIP line-by-line processing: ${samples}×${lines}, ${bands} bands → extracting ${validBandNumbers.length} bands`);
   
   const startTime = performance.now();
-  const bytesPerPixel = 2;
   const bandsPerPixel = bands;
   const pixelsPerLine = samples;
-  const bytesPerLine = pixelsPerLine * bandsPerPixel * bytesPerPixel;
+  const bytesPerLine = pixelsPerLine * bandsPerPixel * bytesPerSample;
   
   // Pre-allocate all band arrays
   for (let i = 0; i < validBandNumbers.length; i++) {
     bandData[i] = new Array(lines);
     for (let line = 0; line < lines; line++) {
-      bandData[i][line] = new Uint16Array(samples);
+      bandData[i][line] = new TypedArray(samples);
     }
   }
 
@@ -312,9 +341,9 @@ else {
   // Process one line at a time
   for (let line = 0; line < lines; line++) {
     // Read entire line's data in one operation
-    const lineStartByte = line * bytesPerLine;
+    const lineStartByte = headerOffset + line * bytesPerLine;
     const lineBuffer = await readFileBytes(dataFile, lineStartByte, bytesPerLine);
-    const rawLineData = createEndianAwareTypedArray(lineBuffer, isBigEndian, metadata.dataType);
+    const rawLineData = createEndianAwareTypedArray(lineBuffer, isBigEndian, dataType);
     
     // Extract only the relevant bands from this line
     for (let sample = 0; sample < pixelsPerLine; sample++) {
@@ -357,7 +386,9 @@ else {
 
 // Extract spectral profile for a single pixel using targeted read
 export async function extractPixelSpectrum(dataFile, metadata, x, y) {
-  const { samples, lines, bands, interleave, isBigEndian } = metadata;
+  const { samples, lines, bands, interleave, isBigEndian, dataType } = metadata;
+  const bytesPerSample = getEnviBytesPerSample(dataType);
+  const headerOffset = metadata.headerOffset || 0;
 
   // Bounds check
   if (x < 0 || x >= samples || y < 0 || y >= lines) {
@@ -369,14 +400,14 @@ export async function extractPixelSpectrum(dataFile, metadata, x, y) {
 
   // For BIP format, all bands for the pixel are contiguous
   if (interleave.toLowerCase() === 'bip') {
-    const pixelStartByte = (y * samples * bands + x * bands) * 2;
-    const pixelSizeBytes = bands * 2;
+    const pixelStartByte = headerOffset + (y * samples * bands + x * bands) * bytesPerSample;
+    const pixelSizeBytes = bands * bytesPerSample;
 
     const pixelBuffer = await readFileBytes(dataFile, pixelStartByte, pixelSizeBytes);
-const rawPixelData = createEndianAwareTypedArray(pixelBuffer, isBigEndian, metadata.dataType);
+const rawPixelData = createEndianAwareTypedArray(pixelBuffer, isBigEndian, dataType);
 
     for (let band = 0; band < bands; band++) {
-      let value = rawPixelData[band];
+      let value = Number(rawPixelData[band]);
 
       if (!isValidPixelValue(value, metadata)) {
         value = 0;
@@ -399,15 +430,14 @@ const rawPixelData = createEndianAwareTypedArray(pixelBuffer, isBigEndian, metad
       let offset;
 
       if (interleave.toLowerCase() === 'bsq') {
-        offset = ((band - 1) * totalPixels + y * samples + x) * 2;
+        offset = headerOffset + ((band - 1) * totalPixels + y * samples + x) * bytesPerSample;
       } else { // BIL
-        offset = (y * samples * bands + (band - 1) * samples + x) * 2;
+        offset = headerOffset + (y * samples * bands + (band - 1) * samples + x) * bytesPerSample;
       }
 
-      // Read just 2 bytes for this one value
-      const valueBuffer = await readFileBytes(dataFile, offset, 2);
-      const rawValue = createEndianAwareTypedArray(valueBuffer, isBigEndian, metadata.dataType);
-      let value = rawValue[0];
+      const valueBuffer = await readFileBytes(dataFile, offset, bytesPerSample);
+      const rawValue = createEndianAwareTypedArray(valueBuffer, isBigEndian, dataType);
+      let value = Number(rawValue[0]);
 
       if (!isValidPixelValue(value, metadata)) {
         value = 0;

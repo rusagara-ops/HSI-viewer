@@ -1,5 +1,32 @@
 import { selectDefaultRGBBands } from './bandSelection.js';
 
+function structuredDataIndex(metadata, isSpectralFirst, band, line, sample) {
+  const bands = metadata.bands;
+  const lines = metadata._sourceLines || metadata.lines;
+  const samples = metadata._sourceSamples || metadata.samples;
+
+  if (isSpectralFirst) {
+    return band * lines * samples + line * samples + sample;
+  }
+
+  return line * samples * bands + sample * bands + band;
+}
+
+function transposeBand(lines) {
+  const sourceHeight = lines.length;
+  const sourceWidth = lines[0]?.length || 0;
+  const transposed = new Array(sourceWidth);
+
+  for (let row = 0; row < sourceWidth; row++) {
+    const line = new Float64Array(sourceHeight);
+    for (let col = 0; col < sourceHeight; col++) {
+      line[col] = lines[col][row];
+    }
+    transposed[row] = line;
+  }
+  return transposed;
+}
+
 // Process structured data (from NetCDF or HDF5 file structure selection)
 // into a format compatible with the existing pipeline
 export function processStructuredData(wavelengthData, reflectanceData, metadata) {
@@ -14,69 +41,17 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
     // Handle different data layouts
     const shape = metadata.originalShape;
     
-    // Handle different data types for NPY vs other formats
+    // Preserve native numeric values. Converting float/double reflectance to
+    // Uint16 causes values above the sampled range to wrap and values in
+    // [0, 1] to collapse to zero.
     let data;
     if (reflectanceData.data instanceof ArrayBuffer) {
-      // For NPY files, the data might already be typed array or ArrayBuffer
+      // Legacy fallback; current structured loaders return TypedArrays.
       data = new Uint16Array(reflectanceData.data);
     } else if (ArrayBuffer.isView(reflectanceData.data)) {
-      // Already a typed array, use as-is or convert as needed
-      if (reflectanceData.data instanceof Uint16Array) {
-        data = reflectanceData.data;
-      } else {
-        // For NPY files with float data, we need to convert properly
-        console.log('🔄 Converting NPY data type:', reflectanceData.data.constructor.name, 'to Uint16Array');
-        
-        // Get a few sample values to understand the data range
-        const sampleSize = Math.min(100, reflectanceData.data.length);
-        let minVal = Number.MAX_VALUE;
-        let maxVal = Number.MIN_VALUE;
-        for (let i = 0; i < sampleSize; i++) {
-          const val = reflectanceData.data[i];
-          if (val < minVal) minVal = val;
-          if (val > maxVal) maxVal = val;
-        }
-        console.log(`  📊 Sample data range: ${minVal} to ${maxVal}`);
-        
-        // Convert with proper scaling
-        data = new Uint16Array(reflectanceData.data.length);
-        if (maxVal > 0) {
-          // For values < 1, scale to use full 16-bit range
-          let scale;
-          if (maxVal <= 1.0) {
-            // Scale small values (0-1 range) to 16-bit range
-            scale = 65535;
-            console.log(`  🔧 Scaling small values (0-${maxVal.toFixed(3)}) to 16-bit range with scale: ${scale}`);
-          } else if (maxVal > 65535) {
-            // Scale large values down to 16-bit range
-            scale = 65535 / maxVal;
-            console.log(`  🔧 Scaling large values down with scale factor: ${scale}`);
-          } else {
-            // Values already in reasonable range
-            scale = 1;
-            console.log(`  🔧 Values in good range, scale factor: ${scale}`);
-          }
-          
-          for (let i = 0; i < reflectanceData.data.length; i++) {
-            data[i] = Math.round(reflectanceData.data[i] * scale);
-          }
-        } else {
-          // Direct conversion for small values
-          for (let i = 0; i < reflectanceData.data.length; i++) {
-            data[i] = Math.round(Math.abs(reflectanceData.data[i]) * 65535);
-          }
-        }
-        
-        // Verify conversion worked
-        let nonZeroCount = 0;
-        for (let i = 0; i < Math.min(1000, data.length); i++) {
-          if (data[i] > 0) nonZeroCount++;
-        }
-        console.log(`  ✅ Conversion verification: ${nonZeroCount}/1000 sample values are non-zero`);
-      }
+      data = reflectanceData.data;
     } else {
-      // Fallback for other formats
-      data = new Uint16Array(reflectanceData.data);
+      data = Float64Array.from(reflectanceData.data || []);
     }
     
     console.log('🔍 NPY Data Layout Detection:');
@@ -145,9 +120,9 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
       console.log(`  🔧 Loading band ${bandNumber} (index ${bandIndex}) from ${isSpectralFirst ? 'spectral-first' : 'interleaved'} data...`);
       
       // Initialize band data structure
-      const bandArray = new Array(lines);
+      let bandArray = new Array(lines);
       for (let line = 0; line < lines; line++) {
-        bandArray[line] = new Uint16Array(samples);
+        bandArray[line] = new Float64Array(samples);
       }
       
       // Fill band data based on layout
@@ -158,7 +133,7 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
         // [bands, lines, samples] layout
         for (let line = 0; line < lines; line++) {
           for (let sample = 0; sample < samples; sample++) {
-            const index = bandIndex * lines * samples + line * samples + sample;
+            const index = structuredDataIndex(metadata, true, bandIndex, line, sample);
             if (index < data.length) {
               bandArray[line][sample] = data[index];
               if (data[index] > 0) validPixels++;
@@ -170,7 +145,7 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
         // [lines, samples, bands] layout
         for (let line = 0; line < lines; line++) {
           for (let sample = 0; sample < samples; sample++) {
-            const index = line * samples * bands + sample * bands + bandIndex;
+            const index = structuredDataIndex(metadata, false, bandIndex, line, sample);
             if (index < data.length) {
               bandArray[line][sample] = data[index];
               if (data[index] > 0) validPixels++;
@@ -179,13 +154,19 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
           }
         }
       }
+
+      if (metadata.isMat73 || metadata.transposeSpatial) {
+        bandArray = transposeBand(bandArray);
+      }
       
       console.log(`    ✅ Band ${bandNumber} loaded: ${validPixels}/${pixelsProcessed} valid pixels`);
       
       // Sample a few pixels to verify data
-      if (lines > 10 && samples > 10) {
+      const renderedLines = bandArray.length;
+      const renderedSamples = bandArray[0]?.length || 0;
+      if (renderedLines > 10 && renderedSamples > 10) {
         const sampleVal1 = bandArray[5][5];
-        const sampleVal2 = bandArray[lines-5][samples-5];
+        const sampleVal2 = bandArray[renderedLines - 5][renderedSamples - 5];
         console.log(`    📊 Sample values: center-ish=${sampleVal1}, corner-ish=${sampleVal2}`);
       }
       
@@ -196,10 +177,15 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
     metadata.defaultBands = defaultBands;
     metadata.loadedBands = defaultBands;
     
+    const transposeSpatial = metadata.isMat73 || metadata.transposeSpatial;
     return {
       bandData,
       metadata: {
         ...metadata,
+        samples: transposeSpatial ? lines : samples,
+        lines: transposeSpatial ? samples : lines,
+        _sourceSamples: samples,
+        _sourceLines: lines,
         wavelengthValues: wavelengthData.values,
         hasRealWavelengths: true,
         wavelengthSource: 'structured file selection'
@@ -213,8 +199,12 @@ export function processStructuredData(wavelengthData, reflectanceData, metadata)
 // Load specific bands from structured data
 export function loadStructuredBands(reflectanceData, metadata, bandNumbers) {
   const { samples, lines, bands } = metadata;
+  const sourceSamples = metadata._sourceSamples || samples;
+  const sourceLines = metadata._sourceLines || lines;
   const shape = metadata.originalShape;
-  const data = new Uint16Array(reflectanceData.data);
+  const data = ArrayBuffer.isView(reflectanceData.data)
+    ? reflectanceData.data
+    : Float64Array.from(reflectanceData.data || []);
   
   // Determine layout
   let isSpectralFirst = false;
@@ -232,28 +222,32 @@ export function loadStructuredBands(reflectanceData, metadata, bandNumbers) {
     const bandIndex = bandNumber - 1; // Convert to 0-based
     
     // Initialize band data structure
-    const bandArray = new Array(lines);
-    for (let line = 0; line < lines; line++) {
-      bandArray[line] = new Uint16Array(samples);
+    let bandArray = new Array(sourceLines);
+    for (let line = 0; line < sourceLines; line++) {
+      bandArray[line] = new Float64Array(sourceSamples);
     }
     
     // Fill band data based on layout
     if (isSpectralFirst) {
       // [bands, lines, samples] layout
-      for (let line = 0; line < lines; line++) {
-        for (let sample = 0; sample < samples; sample++) {
-          const index = bandIndex * lines * samples + line * samples + sample;
+      for (let line = 0; line < sourceLines; line++) {
+        for (let sample = 0; sample < sourceSamples; sample++) {
+          const index = structuredDataIndex(metadata, true, bandIndex, line, sample);
           bandArray[line][sample] = data[index];
         }
       }
     } else {
       // [lines, samples, bands] layout
-      for (let line = 0; line < lines; line++) {
-        for (let sample = 0; sample < samples; sample++) {
-          const index = line * samples * bands + sample * bands + bandIndex;
+      for (let line = 0; line < sourceLines; line++) {
+        for (let sample = 0; sample < sourceSamples; sample++) {
+          const index = structuredDataIndex(metadata, false, bandIndex, line, sample);
           bandArray[line][sample] = data[index];
         }
       }
+    }
+
+    if (metadata.isMat73 || metadata.transposeSpatial) {
+      bandArray = transposeBand(bandArray);
     }
     
     bandData.push(bandArray);
@@ -266,7 +260,9 @@ export function loadStructuredBands(reflectanceData, metadata, bandNumbers) {
 export function extractStructuredPixelSpectrum(reflectanceData, metadata, wavelengthData, x, y) {
   const { samples, lines, bands } = metadata;
   const shape = metadata.originalShape;
-  const data = new Uint16Array(reflectanceData.data);
+  const data = ArrayBuffer.isView(reflectanceData.data)
+    ? reflectanceData.data
+    : Float64Array.from(reflectanceData.data || []);
   
   // Bounds check
   if (x < 0 || x >= samples || y < 0 || y >= lines) {
@@ -287,13 +283,17 @@ export function extractStructuredPixelSpectrum(reflectanceData, metadata, wavele
   for (let band = 0; band < bands; band++) {
     let value;
     
+    const transposeSpatial = metadata.isMat73 || metadata.transposeSpatial;
+    const sourceX = transposeSpatial ? y : x;
+    const sourceY = transposeSpatial ? x : y;
+
     if (isSpectralFirst) {
       // [bands, lines, samples] layout
-      const index = band * lines * samples + y * samples + x;
+      const index = structuredDataIndex(metadata, true, band, sourceY, sourceX);
       value = data[index];
     } else {
       // [lines, samples, bands] layout
-      const index = y * samples * bands + x * bands + band;
+      const index = structuredDataIndex(metadata, false, band, sourceY, sourceX);
       value = data[index];
     }
     

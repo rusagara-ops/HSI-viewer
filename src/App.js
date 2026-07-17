@@ -89,7 +89,7 @@ export default function Home() {
         {/* Compact Header */}
         <div className="flex items-center justify-between mb-2">
           <h1 className="text-lg font-bold">Hyperspectral Data Viewer</h1>
-          <span className="text-xs text-gray-500">ENVI (.hdr + data), GeoTIFF (.tif/.tiff), HDF5 (.h5/.hdf5), or NPY (.npy)</span>
+          <span className="text-xs text-gray-500">ENVI (.hdr + .dat/.bsq/.bil/.bip), GeoTIFF (.tif/.tiff), HDF5 (.h5/.hdf5), MAT (.mat), or NPY (.npy)</span>
         </div>
 
         {/* Compact File Upload Section */}

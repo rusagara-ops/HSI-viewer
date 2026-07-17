@@ -2,10 +2,48 @@ import React, { useState } from 'react';
 import { parseHDF5Structure, loadHDF5Dataset } from '../utils/parseHDF5Structure.js';
 import { parseHDF5StructureFromHeader, loadHDF5DatasetOnDemand, parseHDF5Bands, extractHDF5PixelSpectrum } from '../utils/hdf5HeaderParser.js';
 import { parseNpyStructure, loadNpyVariable } from '../utils/parseNPY.js';
-import { parseMatStructure, loadMatVariable } from '../utils/parseMAT.js';
+import { parseMatStructure, loadMatVariable, detectMatLayout } from '../utils/parseMAT.js';
 import { processStructuredData } from '../utils/processStructuredData.js';
+import { selectDefaultRGBBands } from '../utils/bandSelection.js';
 import FileStructureTree from './FileStructureTree.js';
 
+async function fileContainsHdf5Magic(file) {
+  // MATLAB v7.3 normally places the HDF5 superblock after a user block,
+  // commonly at byte 512 rather than at byte 0.
+  const probeSize = Math.min(file.size, 64 * 1024);
+  const head = new Uint8Array(await file.slice(0, probeSize).arrayBuffer());
+  const signature = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a];
+  const offsets = [0, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+
+  return offsets.some(offset =>
+    offset + signature.length <= head.length &&
+    signature.every((byte, index) => head[offset + index] === byte)
+  );
+}
+
+const MAT_DTYPE_TO_ENVI = {
+  uint8: 1, int16: 2, int32: 3, float32: 4, float64: 5,
+  uint16: 12, uint32: 13,
+};
+
+function normalizeWavelengthValues(values, expectedCount) {
+  const numeric = Array.from(values || [], Number);
+  const finite = numeric.filter(Number.isFinite);
+  const min = finite.length ? Math.min(...finite) : NaN;
+  const max = finite.length ? Math.max(...finite) : NaN;
+  const hasUsefulRange =
+    numeric.length === expectedCount &&
+    finite.length === numeric.length &&
+    max - min > 1;
+
+  if (hasUsefulRange) return numeric;
+
+  console.warn('Invalid or missing wavelengths; generating a 400–700 nm grid.');
+  return Array.from(
+    { length: expectedCount },
+    (_, index) => expectedCount === 1 ? 400 : 400 + index * 300 / (expectedCount - 1)
+  );
+}
 
 const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = null }) => {
   const [fileStructure, setFileStructure] = useState(null);
@@ -51,15 +89,24 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
       let structure;
       const fileName = file.name.toLowerCase();
 
-      if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || fileName.endsWith('.npy') || fileName.endsWith('.mat')) {
+      if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || fileName.endsWith('.nc') || fileName.endsWith('.npy') || fileName.endsWith('.mat')) {
         console.log('Processing structured file:', fileName);
 
         if (fileName.endsWith('.npy')) {
           console.log('Processing NumPy file');
           structure = await parseNpyStructure(file);
         } else if (fileName.endsWith('.mat')) {
-          console.log('Processing MATLAB .mat file');
-          structure = await parseMatStructure(file);
+          // v7.3 .mat is HDF5 under the hood — route there instead of Level-5 parser
+          if (await fileContainsHdf5Magic(file)) {
+            console.log('MATLAB v7.3 (.mat/HDF5) detected — using HDF5 parser');
+            // The header-only parser expects an HDF5 signature at byte 0.
+            // h5wasm's full parser handles MATLAB's user block correctly.
+            structure = await parseHDF5Structure(file);
+            structure.isMat73 = true;
+          } else {
+            console.log('Processing MATLAB Level-5 .mat file');
+            structure = await parseMatStructure(file);
+          }
         } else if (useHeaderOnly) {
           console.log('Using header-only parsing (instant for any file size)');
           structure = await parseHDF5StructureFromHeader(file);
@@ -158,25 +205,90 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
           attributes: reflectanceResult.attributes
         };
 
-      } else if (fileName.endsWith('.mat')) {
-        // Load MATLAB .mat datasets
-        console.log('Loading MATLAB .mat datasets');
-
-        const wavelengthResult  = await loadMatVariable(selectedFile, selectedWavelength);
-        const reflectanceResult = await loadMatVariable(selectedFile, selectedReflectance);
+      } else if (fileName.endsWith('.mat') && fileStructure?.isMat73) {
+        // MATLAB v7.3 — load via HDF5 path
+        console.log('Loading MATLAB v7.3 datasets via HDF5');
+        const wavelengthResult = await loadHDF5Dataset(selectedFile, selectedWavelength, { useSelectiveReading: false });
+        const reflectanceResult = await loadHDF5Dataset(selectedFile, selectedReflectance, { useSelectiveReading: false });
 
         wavelengthData = {
-          values:     Array.from(wavelengthResult.data),
-          attributes: wavelengthResult.attributes,
+          values: Array.from(wavelengthResult.data),
+          attributes: wavelengthResult.attributes
         };
 
         reflectanceData = {
-          data:       reflectanceResult.data,
-          shape:      reflectanceResult.shape,
-          attributes: reflectanceResult.attributes,
+          data: reflectanceResult.data,
+          shape: reflectanceResult.shape,
+          attributes: reflectanceResult.attributes
         };
 
-      } else if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5')) {
+      } else if (fileName.endsWith('.mat')) {
+        // Level-5 .mat — column-major; extract bands with MAT-aware layout
+        console.log('Loading MATLAB Level-5 .mat datasets (column-major)');
+
+        const wavelengthResult = await loadMatVariable(selectedFile, selectedWavelength);
+        wavelengthData = {
+          values: Array.from(wavelengthResult.data),
+          attributes: wavelengthResult.attributes,
+        };
+
+        const varName = selectedReflectance.replace(/^\//, '');
+        const varInfo = fileStructure.matMetadata?.variables?.find(v => v.name === varName);
+        if (!varInfo || varInfo.shape?.length !== 3) {
+          throw new Error(`Reflectance variable '${varName}' not found or not 3D.`);
+        }
+
+        const layout = detectMatLayout(varInfo.shape);
+        const H = varInfo.transposeSpatial ? layout.W : layout.H;
+        const W = varInfo.transposeSpatial ? layout.H : layout.W;
+        const B = layout.B;
+        const defaultBands = selectDefaultRGBBands({
+          bands: B,
+          wavelengthValues: wavelengthData.values,
+        });
+
+        const reflectanceResult = await loadMatVariable(selectedFile, selectedReflectance, {
+          selectiveBands: defaultBands,
+        });
+
+        const dataType = MAT_DTYPE_TO_ENVI[varInfo.dtype] || 12;
+        const metadata = {
+          samples: W,
+          lines: H,
+          bands: B,
+          wavelengthValues: wavelengthData.values,
+          dataType,
+          interleave: 'bsq',
+          byteOrder: 0,
+          isBigEndian: false,
+          headerOffset: 0,
+          filename: selectedFile.name,
+          isStructured: true,
+          isMatFile: true,
+          matMetadata: fileStructure.matMetadata,
+          originalShape: varInfo.shape,
+          matVarInfo: varInfo,
+          defaultBands,
+          loadedBands: defaultBands,
+          hasRealWavelengths: true,
+          wavelengthSource: 'matlab file',
+        };
+
+        onFileProcessed({
+          file: selectedFile,
+          metadata,
+          bandData: reflectanceResult.data,
+          wavelengthData,
+          reflectanceData: {
+            data: reflectanceResult.data,
+            shape: varInfo.shape,
+            attributes: reflectanceResult.attributes,
+          },
+          isStructured: true,
+        });
+        return;
+
+      } else if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || fileName.endsWith('.nc')) {
         // Load HDF5 datasets with H5Web or selective reading for large files
         const fileSizeGB = selectedFile.size / (1024 * 1024 * 1024);
         
@@ -209,6 +321,12 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
         };
       }
 
+      const expectedBandCount = Math.min(...reflectanceData.shape);
+      wavelengthData.values = normalizeWavelengthValues(
+        wavelengthData.values,
+        expectedBandCount
+      );
+
       // Create metadata object compatible with existing pipeline
       let metadata = createMetadataFromStructuredData(
         wavelengthData,
@@ -226,6 +344,15 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
       if (fileName.endsWith('.mat') && fileStructure.matMetadata) {
         metadata.matMetadata = fileStructure.matMetadata;
         metadata.isMatFile = true;
+      }
+      if (fileName.endsWith('.mat') && fileStructure.isMat73) {
+        metadata.isMat73 = true;
+      }
+      if (
+        (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') || fileName.endsWith('.nc')) &&
+        /(?:^|_)xyz(?:_|\.|$)/i.test(fileName)
+      ) {
+        metadata.transposeSpatial = true;
       }
 
       // Process the structured data for the existing pipeline
@@ -309,7 +436,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
         <div className="border-2 border-dashed border-gray-300 rounded-lg p-6">
           <input
             type="file"
-            accept=".h5,.hdf5,.npy,.mat"
+            accept=".h5,.hdf5,.nc,.npy,.mat"
             onChange={(e) => handleFileSelect(e.target.files[0])}
             className="hidden"
             id="structured-file-input"
@@ -321,7 +448,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
             <div className="text-4xl mb-2">📁</div>
             <div className="text-lg font-medium">Select structured data file</div>
             <div className="text-sm text-gray-500">
-              Supported formats: .h5, .hdf5, .npy, .mat
+              Supported formats: .h5, .hdf5, .nc, .npy, .mat
             </div>
           </label>
         </div>

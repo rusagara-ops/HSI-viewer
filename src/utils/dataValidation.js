@@ -10,17 +10,23 @@ export function isValidPixelValue(value, metadata) {
   if (!isNaN(ignoreValue) && value === ignoreValue) {
     return false;
   }
-  
-  if (value < 0 || value === 0) return false;
-  
+
   const dataType = metadata.dataType || 12;
+
+  // Float/double: reject non-finite values only (0 can be valid reflectance)
+  if (dataType === 4 || dataType === 5) {
+    return Number.isFinite(value);
+  }
+
+  if (value < 0 || value === 0) return false;
+
   if (dataType === 12 || dataType === 2) { // 16-bit data
     // catches corrupted sensor data
     if (value > 55000) return false;
-    
+
     // Max uint16 value often used as sentinel
     if (value === 65535) return false;
   }
-  
+
   return true;
 }

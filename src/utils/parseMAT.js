@@ -67,18 +67,8 @@ async function readFileSlice(file, start, len) {
 /**
  * Decompress a zlib-deflated buffer using the browser's DecompressionStream API.
  */
-async function decompressDeflate(compressedData) {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error(
-      'DecompressionStream not available in this browser. ' +
-      'Please re-save your .mat file uncompressed: save(filename, vars, \'-v6\') in MATLAB.'
-    );
-  }
-  const bytes = compressedData instanceof Uint8Array
-    ? compressedData
-    : new Uint8Array(compressedData);
-
-  const ds = new DecompressionStream('deflate-raw');
+async function decompressWithFormat(bytes, format) {
+  const ds = new DecompressionStream(format);
   const writer = ds.writable.getWriter();
   const reader = ds.readable.getReader();
 
@@ -98,6 +88,26 @@ async function decompressDeflate(compressedData) {
   let off = 0;
   for (const c of chunks) { out.set(c, off); off += c.length; }
   return out.buffer;
+}
+
+async function decompressDeflate(compressedData) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error(
+      'DecompressionStream not available in this browser. ' +
+      'Please re-save your .mat file uncompressed: save(filename, vars, \'-v6\') in MATLAB.'
+    );
+  }
+  const bytes = compressedData instanceof Uint8Array
+    ? compressedData
+    : new Uint8Array(compressedData);
+
+  // MATLAB v7 uses zlib (0x78 header). Some writers use raw deflate — try both.
+  const isZlib = bytes.length >= 2 && bytes[0] === 0x78;
+  try {
+    return await decompressWithFormat(bytes, isZlib ? 'deflate' : 'deflate-raw');
+  } catch {
+    return await decompressWithFormat(bytes, isZlib ? 'deflate-raw' : 'deflate');
+  }
 }
 
 // ── Tag and subelement parsing ───────────────────────────────────────────────
@@ -215,15 +225,30 @@ export async function scanMatFile(file) {
   const buf  = await readFileSlice(file, 0, SCAN_BYTES);
   const view = new DataView(buf);
 
-  // Bytes 126–127: endian indicator.  'MI' (0x4D49) = little-endian.  'IM' (0x494D) = big-endian.
+  // Bytes 126–127: endian indicator.
+  // Per MATLAB: 'IM' (0x494D) = little-endian, 'MI' (0x4D49) = big-endian.
   const endianMark = view.getUint16(126, false);
   if (endianMark !== 0x4D49 && endianMark !== 0x494D) {
     throw new Error('Not a valid .mat file (bad endian marker at byte 126).');
   }
-  const isLE = endianMark === 0x4D49;
 
-  // Bytes 124–125: version.
-  const version = view.getUint16(124, isLE);
+  // Prefer version-field endianness — some files have a mismatched endian indicator.
+  // Version should be 0x0100; whichever byte order yields that is the true endianness.
+  const versionLE = view.getUint16(124, true);
+  const versionBE = view.getUint16(124, false);
+  let isLE, version;
+  if (versionLE === 0x0100) {
+    isLE = true;
+    version = versionLE;
+  } else if (versionBE === 0x0100) {
+    isLE = false;
+    version = versionBE;
+  } else {
+    // Fall back to endian marker ('IM' = LE, 'MI' = BE)
+    isLE = endianMark === 0x494D;
+    version = view.getUint16(124, isLE);
+  }
+
   if (version === 0x0200) {
     throw new Error(
       'MATLAB v7.3 HDF5-based .mat files are not supported here. ' +
@@ -243,9 +268,13 @@ export async function scanMatFile(file) {
 
     if (tag.type === MI.COMPRESSED) {
       try {
-        const compBytes = new Uint8Array(
-          buf, tag.dataStart, Math.min(tag.byteCount, SCAN_BYTES - tag.dataStart)
-        );
+        let compBytes;
+        if (tag.dataStart + tag.byteCount <= SCAN_BYTES) {
+          compBytes = new Uint8Array(buf, tag.dataStart, tag.byteCount);
+        } else {
+          const fullBuf = await readFileSlice(file, tag.dataStart, tag.byteCount);
+          compBytes = new Uint8Array(fullBuf);
+        }
         const decompBuf  = await decompressDeflate(compBytes);
         const innerView  = new DataView(decompBuf);
         const innerTag   = readTag(innerView, 0, isLE);
@@ -274,8 +303,22 @@ export async function scanMatFile(file) {
       }
     }
 
-    cursor += tag.totalSize;
+    // MATLAB Level-5 writers commonly omit 8-byte padding after an
+    // miCOMPRESSED top-level element (the uncompressed elements are padded).
+    // Using readTag().totalSize here skips bytes from the next variable and can
+    // make a valid 3D cube disappear from the structure tree.
+    cursor += tag.type === MI.COMPRESSED
+      ? 8 + tag.byteCount
+      : tag.totalSize;
     if (cursor >= file.size) break;
+  }
+
+  const sourceIsZyx = /(?:^|_)zyx(?:_|\.|$)/i.test(file.name);
+  for (const variable of variables) {
+    variable.transposeSpatial =
+      sourceIsZyx &&
+      variable.shape.length === 3 &&
+      detectMatLayout(variable.shape).bandsIndex === 0;
   }
 
   return { isLE, variables };
@@ -379,6 +422,21 @@ function extractBand_HBW(flat, H, W, B, bIdx, TypedArrayCtor) {
   return lines;
 }
 
+function transposeBand(lines, TypedArrayCtor) {
+  const sourceHeight = lines.length;
+  const sourceWidth = lines[0]?.length || 0;
+  const transposed = new Array(sourceWidth);
+
+  for (let row = 0; row < sourceWidth; row++) {
+    const line = new TypedArrayCtor(sourceHeight);
+    for (let col = 0; col < sourceHeight; col++) {
+      line[col] = lines[col][row];
+    }
+    transposed[row] = line;
+  }
+  return transposed;
+}
+
 /**
  * Detect bands/height/width from a 3D shape.
  * Uses the same heuristic as parseNPY: smallest dimension = bands.
@@ -419,8 +477,13 @@ export async function parseMatStructure(file) {
   }
 
   const parsingTime = performance.now() - t0;
-  const arrays3D    = variables.filter(v => v.shape.length === 3);
-  const arrays1D    = variables.filter(v => v.shape.length === 1 && v.shape[0] > 3);
+  const arrays3D = variables.filter(v => v.shape.length === 3);
+  const wavelengthVectors = variables.filter(v => {
+    const is1D = v.shape.length === 1;
+    const isSingleton2D = v.shape.length === 2 && v.shape.some(dimension => dimension === 1);
+    const elementCount = v.shape.reduce((total, dimension) => total * dimension, 1);
+    return (is1D || isSingleton2D) && elementCount > 3;
+  });
 
   const structure = {
     name:        file.name,
@@ -435,7 +498,10 @@ export async function parseMatStructure(file) {
 
   for (const v of variables) {
     const is3D = v.shape.length === 3;
-    const is1D = v.shape.length === 1 && v.shape[0] > 3;
+    const isSingleton2D = v.shape.length === 2 && v.shape.some(dimension => dimension === 1);
+    const elementCount = v.shape.reduce((total, dimension) => total * dimension, 1);
+    const isWavelengthVector =
+      (v.shape.length === 1 || isSingleton2D) && elementCount > 3;
     structure.children.push({
       name:                   v.name,
       type:                   'dataset',
@@ -443,14 +509,14 @@ export async function parseMatStructure(file) {
       shape:                  v.shape,
       dtype:                  v.dtype,
       isReflectanceCandidate: is3D,
-      isWavelengthCandidate:  is1D,
+      isWavelengthCandidate:  isWavelengthVector,
       description:            `${v.shape.join(' × ')} ${v.dtype}${v.isCompressed ? ' (compressed)' : ''}`,
       matVarInfo:             v,
     });
   }
 
   // If there are 3D arrays but no 1D wavelength array, offer a virtual wavelength node
-  if (arrays3D.length > 0 && arrays1D.length === 0) {
+  if (arrays3D.length > 0 && wavelengthVectors.length === 0) {
     const hsi      = arrays3D[0];
     const numBands = Math.min(...hsi.shape);
     structure.children.push({
@@ -503,6 +569,9 @@ export async function loadMatSpecificBands(file, varInfo, bandNumbers) {
     if      (bandsIndex === 2) bandData[i] = extractBand_HWB(flat, H, W,    bIdx, typeInfo.A);
     else if (bandsIndex === 0) bandData[i] = extractBand_BHW(flat, H, W, B, bIdx, typeInfo.A);
     else                       bandData[i] = extractBand_HBW(flat, H, W, B, bIdx, typeInfo.A);
+    if (varInfo.transposeSpatial) {
+      bandData[i] = transposeBand(bandData[i], typeInfo.A);
+    }
   }
 
   console.log(`Band extraction done in ${(performance.now() - t0).toFixed(0)} ms`);
@@ -523,8 +592,11 @@ export async function loadMatVariable(file, datasetPath, options = {}) {
     if (!hsi) throw new Error('Cannot generate wavelengths: no 3D array found in .mat file.');
     const numBands   = Math.min(...hsi.shape);
     const wavelengths = new Float64Array(numBands);
-    for (let i = 0; i < numBands; i++) wavelengths[i] = 400 + (i * 2100 / numBands);
-    console.warn('Using generated wavelengths. For accurate analysis, store a wavelength array in the .mat file.');
+    // Default VNIR grid (matches common NTIRE-style cubes); better RGB than 400–2500 stretch
+    for (let i = 0; i < numBands; i++) {
+      wavelengths[i] = numBands === 1 ? 400 : 400 + (i * 300 / (numBands - 1));
+    }
+    console.warn('Using generated wavelengths (400–700 nm). For accurate analysis, store a wavelength array in the .mat file.');
     return {
       data:       wavelengths,
       shape:      [numBands],
@@ -565,7 +637,9 @@ export async function extractMatPixelSpectrum(file, matVarInfo, x, y, wavelength
   const { shape, miDataType } = matVarInfo;
   if (shape.length !== 3) throw new Error(`Expected 3D array, got shape [${shape.join(', ')}]`);
 
-  const { bandsIndex, H, W, B } = detectMatLayout(shape);
+  const { bandsIndex, H: sourceH, W: sourceW, B } = detectMatLayout(shape);
+  const H = matVarInfo.transposeSpatial ? sourceW : sourceH;
+  const W = matVarInfo.transposeSpatial ? sourceH : sourceW;
 
   if (x < 0 || x >= W || y < 0 || y >= H) {
     throw new Error(`Pixel (${x}, ${y}) out of bounds (${W}×${H})`);
@@ -576,9 +650,15 @@ export async function extractMatPixelSpectrum(file, matVarInfo, x, y, wavelength
 
   for (let b = 0; b < B; b++) {
     let value;
-    if      (bandsIndex === 2) value = flat[y + x * H + b * H * W];
-    else if (bandsIndex === 0) value = flat[b + y * B + x * B * H];
-    else                       value = flat[y + b * H + x * H * B];
+    if (bandsIndex === 2) {
+      value = flat[y + x * sourceH + b * sourceH * sourceW];
+    } else if (bandsIndex === 0 && matVarInfo.transposeSpatial) {
+      value = flat[b + x * B + y * B * sourceH];
+    } else if (bandsIndex === 0) {
+      value = flat[b + y * B + x * B * sourceH];
+    } else {
+      value = flat[y + b * sourceH + x * sourceH * B];
+    }
 
     const wavelength = wavelengthData?.values?.[b] ?? (400 + b * 2100 / B);
     spectrum.push({ band: b + 1, wavelength, value });

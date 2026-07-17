@@ -21,12 +21,14 @@ const FileStructureTree = ({ structure, onDatasetSelect, selectedWavelength, sel
     const warnings = [];
     const dimensions = node.shape.length;
 
-    // Check if suitable for wavelength data (should be 1D)
-    const isGoodForWavelength = dimensions === 1;
+    // MATLAB/HDF5 commonly stores vectors as [1, N] or [N, 1].
+    const isGoodForWavelength =
+      dimensions === 1 ||
+      (dimensions === 2 && node.shape.some(dimension => dimension === 1));
     if (!isGoodForWavelength && node.isWavelengthCandidate) {
       warnings.push({
         type: 'wavelength',
-        message: `Wavelength data should be 1-dimensional, but this dataset has ${dimensions}D shape [${node.shape.join(' × ')}]`
+        message: `Wavelength data should be a vector, but this dataset has shape [${node.shape.join(' × ')}]`
       });
     }
 
@@ -110,7 +112,7 @@ const FileStructureTree = ({ structure, onDatasetSelect, selectedWavelength, sel
                       ? 'bg-blue-100 text-blue-800 hover:bg-blue-200'
                       : 'bg-gray-200 text-gray-500 cursor-not-allowed'
                 }`}
-                title={validation.isGoodForWavelength ? "Select as wavelength data" : "Invalid for wavelength data - must be 1-dimensional"}
+                title={validation.isGoodForWavelength ? "Select as wavelength data" : "Invalid for wavelength data - must be a vector"}
               >
                 λ
               </button>
@@ -148,7 +150,7 @@ const FileStructureTree = ({ structure, onDatasetSelect, selectedWavelength, sel
             {node.shape && (
               <div className="mt-1">
                 <span className={validation.isGoodForWavelength ? 'text-blue-600' : 'text-gray-400'}>
-                  λ: {validation.isGoodForWavelength ? 'Valid for wavelength' : 'Invalid (need 1D)'}
+                  λ: {validation.isGoodForWavelength ? 'Valid for wavelength' : 'Invalid (need vector)'}
                 </span>
                 {' • '}
                 <span className={validation.isGoodForReflectance ? 'text-green-600' : 'text-gray-400'}>

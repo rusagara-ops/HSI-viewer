@@ -21,14 +21,15 @@ const FileUpload = ({ onDataReady }) => {
       
       // Allow structured formats
       if (fileName.endsWith('.h5') || fileName.endsWith('.hdf5') ||
-          fileName.endsWith('.npy') || fileName.endsWith('.mat') ||
+          fileName.endsWith('.nc') || fileName.endsWith('.npy') || fileName.endsWith('.mat') ||
           fileName.endsWith('.tif') || fileName.endsWith('.tiff')) {
         return true;
       }
       
-      // Allow ENVI files with proper extensions
-      if (fileName.endsWith('.hdr') || fileName.endsWith('.bsq') || 
-          fileName.endsWith('.bil') || fileName.endsWith('.bip')) {
+      // Allow ENVI files with proper extensions (.dat is common for ENVI binaries)
+      if (fileName.endsWith('.hdr') || fileName.endsWith('.bsq') ||
+          fileName.endsWith('.bil') || fileName.endsWith('.bip') ||
+          fileName.endsWith('.dat')) {
         return true;
       }
       
@@ -44,7 +45,7 @@ const FileUpload = ({ onDataReady }) => {
     if (validFiles.length !== files.length) {
       const rejectedFiles = files.filter(file => !validFiles.includes(file));
       const rejectedNames = rejectedFiles.map(f => f.name).join(', ');
-      alert(`Some files were not accepted: ${rejectedNames}\n\nAllowed files:\n- Structured: .h5, .hdf5, .npy, .mat\n- GeoTIFF: .tif, .tiff\n- ENVI: .hdr (header), .bsq/.bil/.bip (binary), or no extension (binary)`);
+      alert(`Some files were not accepted: ${rejectedNames}\n\nAllowed files:\n- Structured: .h5, .hdf5, .nc, .npy, .mat\n- GeoTIFF: .tif, .tiff\n- ENVI: .hdr (header), .dat/.bsq/.bil/.bip (binary), or no extension (binary)`);
     }
     
     if (validFiles.length > 0) {
@@ -63,7 +64,8 @@ const FileUpload = ({ onDataReady }) => {
       
       const h5Files = [...files].filter(file => 
         file.name.toLowerCase().endsWith('.h5') || 
-        file.name.toLowerCase().endsWith('.hdf5'));
+        file.name.toLowerCase().endsWith('.hdf5') ||
+        file.name.toLowerCase().endsWith('.nc'));
 
       console.log('Files uploaded:', [...files].map(f => f.name));
       console.log('TIFF files found:', tiffFiles.map(f => f.name));
@@ -296,7 +298,7 @@ const FileUpload = ({ onDataReady }) => {
 
     // 2. If not found, check for files with known extensions
     if (!dataFile) {
-      const dataExtensions = ['.bsq', '.BSQ', '.bil', '.BIL', '.bip', '.BIP'];
+      const dataExtensions = ['.dat', '.DAT', '.bsq', '.BSQ', '.bil', '.BIL', '.bip', '.BIP'];
       dataFile = [...files].find(file =>
         dataExtensions.some(ext => file.name.toLowerCase().endsWith(ext)));
     }
@@ -361,6 +363,7 @@ const FileUpload = ({ onDataReady }) => {
   const getFileType = (fileName) => {
     const lowerName = fileName.toLowerCase();
     if (lowerName.endsWith('.h5') || lowerName.endsWith('.hdf5')) return 'hdf5';
+    if (lowerName.endsWith('.nc')) return 'netcdf';
     if (lowerName.endsWith('.npy')) return 'numpy';
     if (lowerName.endsWith('.mat')) return 'matlab';
     return 'unknown';
