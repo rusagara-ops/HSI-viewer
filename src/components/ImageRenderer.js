@@ -7,18 +7,48 @@ import { loadMatSpecificBands, extractMatPixelSpectrum } from '../utils/parseMAT
 import { isValidPixelValue } from '../utils/dataValidation';
 import { useSharedSpectral } from '../utils/sharedSpectralContent';
 
-const ExportButton = ({ svgRef, fileName = "spectral-profile" }) => {
+const ExportCsvButton = ({ spectralData, fileName = "spectral-profile" }) => {
   const handleExport = () => {
-    if (!svgRef.current) return;
-    const svgElement = svgRef.current;
-    const svgClone = svgElement.cloneNode(true);
-    svgClone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-    const svgData = new XMLSerializer().serializeToString(svgClone);
-    const blob = new Blob([svgData], { type: "image/svg+xml" });
+    if (!spectralData?.length) return;
+
+    const wavelengthValues = new Map();
+    const spectraByWavelength = spectralData.map((profile) => {
+      const values = new Map();
+      profile.spectrum?.forEach((point) => {
+        const wavelength = Number(point.wavelength);
+        if (!Number.isFinite(wavelength)) return;
+        const key = wavelength.toPrecision(15);
+        wavelengthValues.set(key, wavelength);
+        values.set(key, point.value);
+      });
+      return values;
+    });
+
+    const orderedWavelengths = Array.from(wavelengthValues.entries())
+      .sort((a, b) => a[1] - b[1]);
+    const escapeCsvValue = (value) =>
+      `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      'Wavelength',
+      ...spectralData.map((profile) =>
+        profile.imageSource
+          ? `${profile.name} (${profile.imageSource})`
+          : profile.name
+      ),
+    ];
+    const rows = orderedWavelengths.map(([key, wavelength]) => [
+      wavelength,
+      ...spectraByWavelength.map((values) => values.get(key) ?? ''),
+    ]);
+    const csv = [headers, ...rows]
+      .map((row) => row.map(escapeCsvValue).join(','))
+      .join('\r\n');
+
+    const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${fileName}.svg`;
+    link.download = `${fileName}.csv`;
     document.body.appendChild(link);
     link.click();
     setTimeout(() => {
@@ -31,9 +61,9 @@ const ExportButton = ({ svgRef, fileName = "spectral-profile" }) => {
     <button
       onClick={handleExport}
       className="text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50"
-      title="Export as SVG"
+      title="Export spectra as CSV"
     >
-      Export
+      Export CSV
     </button>
   );
 };
@@ -1450,7 +1480,10 @@ const ImageRenderer = ({
               </span>
             </div>
             <div className="flex items-center space-x-1">
-              <ExportButton svgRef={svgRef} fileName={`spectral-profile-${new Date().toISOString().slice(0, 10)}`} />
+              <ExportCsvButton
+                spectralData={filteredSpectralDataArray}
+                fileName={`spectral-profile-${new Date().toISOString().slice(0, 10)}`}
+              />
               <button
                 className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50"
                 onClick={clearAllSpectra}
