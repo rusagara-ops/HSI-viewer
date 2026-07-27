@@ -2,9 +2,16 @@ import React, { useState } from 'react';
 import { parseHDF5Structure, loadHDF5Dataset } from '../utils/parseHDF5Structure.js';
 import { parseHDF5StructureFromHeader, loadHDF5DatasetOnDemand, parseHDF5Bands, extractHDF5PixelSpectrum } from '../utils/hdf5HeaderParser.js';
 import { parseNpyStructure, loadNpyVariable } from '../utils/parseNPY.js';
-import { parseMatStructure, loadMatVariable, detectMatLayout } from '../utils/parseMAT.js';
+import { parseMatStructure, loadMatVariable } from '../utils/parseMAT.js';
 import { processStructuredData } from '../utils/processStructuredData.js';
 import { selectDefaultRGBBands } from '../utils/bandSelection.js';
+import {
+  resolveBandAxis,
+  resolveBandAxisChoice,
+  bandAxisOptionLabel,
+  deriveSpatialDimensions,
+  findDatasetNode,
+} from '../utils/bandAxis.js';
 import FileStructureTree from './FileStructureTree.js';
 
 async function fileContainsHdf5Magic(file) {
@@ -50,6 +57,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
   const [selectedFile, setSelectedFile] = useState(null);
   const [selectedWavelength, setSelectedWavelength] = useState(null);
   const [selectedReflectance, setSelectedReflectance] = useState(null);
+  const [selectedBandAxis, setSelectedBandAxis] = useState('auto');
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState(null);
   const [useSelectiveReading] = useState(true);
@@ -69,6 +77,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
     setFileStructure(null);
     setSelectedWavelength(null);
     setSelectedReflectance(null);
+    setSelectedBandAxis('auto');
     setError(null);
     setIsProcessing(true);
 
@@ -169,8 +178,10 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
   const handleDatasetSelect = (path, dataType) => {
     if (dataType === 'wavelength') {
       setSelectedWavelength(path === selectedWavelength ? null : path);
+      setSelectedBandAxis('auto');
     } else if (dataType === 'reflectance') {
       setSelectedReflectance(path === selectedReflectance ? null : path);
+      setSelectedBandAxis('auto');
     }
   };
 
@@ -238,10 +249,16 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
           throw new Error(`Reflectance variable '${varName}' not found or not 3D.`);
         }
 
-        const layout = detectMatLayout(varInfo.shape);
-        const H = varInfo.transposeSpatial ? layout.W : layout.H;
-        const W = varInfo.transposeSpatial ? layout.H : layout.W;
-        const B = layout.B;
+        const wavelengthBandCount = wavelengthData.values?.length || null;
+        const bandAxis = resolveBandAxisChoice(
+          varInfo.shape,
+          wavelengthBandCount,
+          selectedBandAxis
+        );
+        const dims = deriveSpatialDimensions(varInfo.shape, bandAxis);
+        const H = varInfo.transposeSpatial ? dims.width : dims.height;
+        const W = varInfo.transposeSpatial ? dims.height : dims.width;
+        const B = dims.bands;
         const defaultBands = selectDefaultRGBBands({
           bands: B,
           wavelengthValues: wavelengthData.values,
@@ -256,6 +273,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
           samples: W,
           lines: H,
           bands: B,
+          bandAxis,
           wavelengthValues: wavelengthData.values,
           dataType,
           interleave: 'bsq',
@@ -267,7 +285,7 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
           isMatFile: true,
           matMetadata: fileStructure.matMetadata,
           originalShape: varInfo.shape,
-          matVarInfo: varInfo,
+          matVarInfo: { ...varInfo, bandsIndex: bandAxis },
           defaultBands,
           loadedBands: defaultBands,
           hasRealWavelengths: true,
@@ -321,7 +339,13 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
         };
       }
 
-      const expectedBandCount = Math.min(...reflectanceData.shape);
+      const wavelengthBandCount = wavelengthData.values?.length || null;
+      const bandAxis = resolveBandAxisChoice(
+        reflectanceData.shape,
+        wavelengthBandCount,
+        selectedBandAxis
+      );
+      const expectedBandCount = reflectanceData.shape[bandAxis];
       wavelengthData.values = normalizeWavelengthValues(
         wavelengthData.values,
         expectedBandCount
@@ -331,7 +355,8 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
       let metadata = createMetadataFromStructuredData(
         wavelengthData,
         reflectanceData,
-        selectedFile.name
+        selectedFile.name,
+        bandAxis
       );
       
       // Add NPY-specific metadata for on-demand spectrum extraction
@@ -375,31 +400,21 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
     }
   };
 
-  const createMetadataFromStructuredData = (wavelengthData, reflectanceData, filename) => {
+  const createMetadataFromStructuredData = (wavelengthData, reflectanceData, filename, bandAxisChoice = 'auto') => {
     const shape = reflectanceData.shape;
-    
-    // Try to determine the data layout from shape
-    let samples, lines, bands;
-    if (shape.length === 3) {
-      // Common layouts: [lines, samples, bands] or [bands, lines, samples]
-      if (shape[2] === wavelengthData.values.length) {
-        // [lines, samples, bands] format
-        [lines, samples, bands] = shape;
-      } else if (shape[0] === wavelengthData.values.length) {
-        // [bands, lines, samples] format
-        [bands, lines, samples] = shape;
-      } else {
-        // Fallback: assume [lines, samples, bands]
-        [lines, samples, bands] = shape;
-      }
-    } else {
+    if (shape.length !== 3) {
       throw new Error(`Unsupported reflectance data shape: ${shape}`);
     }
+
+    const wavelengthBandCount = wavelengthData.values?.length || null;
+    const bandAxis = resolveBandAxisChoice(shape, wavelengthBandCount, bandAxisChoice);
+    const { height: lines, width: samples, bands } = deriveSpatialDimensions(shape, bandAxis);
 
     return {
       samples,
       lines,
       bands,
+      bandAxis,
       wavelengthValues: wavelengthData.values,
       dataType: 12, // Default to uint16
       interleave: 'bsq',
@@ -512,6 +527,43 @@ const StructuredFileUpload = ({ onFileProcessed, initialFile = null, onCancel = 
                 <span className="text-gray-500">Not selected</span>
               )}
             </div>
+            {selectedReflectance && (() => {
+              const node = findDatasetNode(fileStructure, selectedReflectance);
+              if (!node?.shape || node.shape.length !== 3) return null;
+              const wlNode = selectedWavelength
+                ? findDatasetNode(fileStructure, selectedWavelength)
+                : null;
+              const wavelengthBandCount =
+                wlNode?.shape?.find((dim) => dim > 1) ?? wlNode?.shape?.[0] ?? null;
+              const autoAxis = resolveBandAxis(node.shape, wavelengthBandCount);
+              const bandAxis = resolveBandAxisChoice(node.shape, wavelengthBandCount, selectedBandAxis);
+              const dims = deriveSpatialDimensions(node.shape, bandAxis);
+              return (
+                <div className="pt-2 space-y-2">
+                  <label className="block font-medium">
+                    Spectral band dimension:
+                    <select
+                      value={selectedBandAxis}
+                      onChange={(e) => setSelectedBandAxis(e.target.value)}
+                      className="mt-1 block w-full rounded border border-gray-300 px-2 py-1 text-sm"
+                      disabled={isProcessing}
+                    >
+                      <option value="auto">
+                        Auto-detect{wavelengthBandCount != null ? ` (axis ${autoAxis})` : ''}
+                      </option>
+                      {node.shape.map((_, axis) => (
+                        <option key={axis} value={String(axis)}>
+                          {bandAxisOptionLabel(node.shape, axis, wavelengthBandCount, autoAxis)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="text-xs text-gray-600">
+                    Interpreted as {dims.height} rows × {dims.width} columns × {dims.bands} bands
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

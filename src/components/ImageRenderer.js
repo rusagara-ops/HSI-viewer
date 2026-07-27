@@ -4,7 +4,7 @@ import { parseGeoTIFFBands, extractGeoTIFFPixelSpectrum } from '../utils/parseGe
 import { parseHDF5Bands, extractHDF5PixelSpectrum } from '../utils/parseHDF5';
 import { loadStructuredBands, extractStructuredPixelSpectrum } from '../utils/processStructuredData';
 import { loadMatSpecificBands, extractMatPixelSpectrum } from '../utils/parseMAT';
-import { isValidPixelValue } from '../utils/dataValidation';
+import { isValidPixelValue, getDefaultDisplayRange } from '../utils/dataValidation';
 import { useSharedSpectral } from '../utils/sharedSpectralContent';
 
 const ExportCsvButton = ({ spectralData, fileName = "spectral-profile" }) => {
@@ -393,7 +393,8 @@ const ImageRenderer = ({
     const statsStartTime = performance.now();
     
     const calculateBandStats = (bandIndex) => {
-      if (!currentBandData[bandIndex]) return { min: 0, max: 65535 };
+      const fallback = getDefaultDisplayRange(metadata?.dataType);
+      if (!currentBandData[bandIndex]) return { ...fallback };
 
       const values = [];
       const skipInterval = Math.max(5, Math.floor(Math.sqrt(samples * lines) / 100)); // Adaptive sampling
@@ -417,28 +418,26 @@ const ImageRenderer = ({
         if (sampleCount >= maxSamples) break;
       }
 
-      if (values.length === 0) return { min: 0, max: 65535 };
+      if (values.length === 0) return { ...fallback };
 
-      // Use faster partial sort for large arrays
-      if (values.length > 1000) {
-        const lowerIndex = Math.floor(values.length * normalizationSettings.lowerPercentile);
-        const upperIndex = Math.floor(values.length * normalizationSettings.upperPercentile);
-        
-        // Use nth_element equivalent for better performance
-        values.sort((a, b) => a - b);
-        const min = values[lowerIndex] || 0;
-        const max = Math.max(values[upperIndex] || 1, min + 1);
-        
-        return { min, max };
-      } else {
-        values.sort((a, b) => a - b);
-        const lowerIndex = Math.floor(values.length * normalizationSettings.lowerPercentile);
-        const upperIndex = Math.floor(values.length * normalizationSettings.upperPercentile);
-        const min = values[lowerIndex] || 0;
-        const max = Math.max(values[upperIndex] || 1, min + 1);
-
-        return { min, max };
+      values.sort((a, b) => a - b);
+      const last = values.length - 1;
+      const lowerIndex = Math.min(
+        last,
+        Math.max(0, Math.floor(normalizationSettings.lowerPercentile * last))
+      );
+      const upperIndex = Math.min(
+        last,
+        Math.max(lowerIndex, Math.floor(normalizationSettings.upperPercentile * last))
+      );
+      const min = values[lowerIndex];
+      let max = values[upperIndex];
+      if (!(max > min)) {
+        // Degenerate range: keep a tiny epsilon so mapping stays defined.
+        max = min + Number.EPSILON;
       }
+
+      return { min, max };
     };
 
     // Calculate stats for each RGB band

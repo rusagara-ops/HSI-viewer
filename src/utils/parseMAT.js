@@ -442,11 +442,15 @@ function transposeBand(lines, TypedArrayCtor) {
  * Uses the same heuristic as parseNPY: smallest dimension = bands.
  * Returns { bandsIndex, H, W, B }.
  */
-export function detectMatLayout(shape) {
+export function detectMatLayout(shape, bandsIndexOverride = null) {
   let bandsIndex = 0;
   let minDim = shape[0];
   if (shape[1] < minDim) { bandsIndex = 1; minDim = shape[1]; }
   if (shape[2] < minDim) { bandsIndex = 2; }
+
+  if (Number.isInteger(bandsIndexOverride) && bandsIndexOverride >= 0 && bandsIndexOverride < shape.length) {
+    bandsIndex = bandsIndexOverride;
+  }
 
   let H, W, B;
   if      (bandsIndex === 2) { [H, W, B] = shape; }
@@ -551,7 +555,7 @@ export async function loadMatSpecificBands(file, varInfo, bandNumbers) {
   if (!typeInfo) throw new Error(`Unsupported MATLAB data type: ${miDataType}`);
   if (shape.length !== 3) throw new Error(`Expected 3D array, got shape [${shape.join(', ')}]`);
 
-  const { bandsIndex, H, W, B } = detectMatLayout(shape);
+  const { bandsIndex, H, W, B } = detectMatLayout(shape, varInfo.bandsIndex);
   const validBands = bandNumbers.map(n => Math.max(1, Math.min(B, Math.floor(n) || 1)));
 
   console.log(
@@ -637,7 +641,7 @@ export async function extractMatPixelSpectrum(file, matVarInfo, x, y, wavelength
   const { shape, miDataType } = matVarInfo;
   if (shape.length !== 3) throw new Error(`Expected 3D array, got shape [${shape.join(', ')}]`);
 
-  const { bandsIndex, H: sourceH, W: sourceW, B } = detectMatLayout(shape);
+  const { bandsIndex, H: sourceH, W: sourceW, B } = detectMatLayout(shape, matVarInfo.bandsIndex);
   const H = matVarInfo.transposeSpatial ? sourceW : sourceH;
   const W = matVarInfo.transposeSpatial ? sourceH : sourceW;
 

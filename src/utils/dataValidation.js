@@ -5,6 +5,7 @@
  * @returns {boolean} True if valid, false if should be ignored
  */
 export function isValidPixelValue(value, metadata) {
+  if (!Number.isFinite(value)) return false;
 
   const ignoreValue = parseFloat(metadata["data ignore value"]);
   if (!isNaN(ignoreValue) && value === ignoreValue) {
@@ -13,12 +14,13 @@ export function isValidPixelValue(value, metadata) {
 
   const dataType = metadata.dataType || 12;
 
-  // Float/double: reject non-finite values only (0 can be valid reflectance)
+  // Float/double: keep finite values, including 0 / negatives.
   if (dataType === 4 || dataType === 5) {
-    return Number.isFinite(value);
+    return true;
   }
 
-  if (value < 0 || value === 0) return false;
+  // Integer types: keep 0 (valid DN / reflectance floor). Reject only negatives.
+  if (value < 0) return false;
 
   if (dataType === 12 || dataType === 2) { // 16-bit data
     // catches corrupted sensor data
@@ -29,4 +31,15 @@ export function isValidPixelValue(value, metadata) {
   }
 
   return true;
+}
+
+export function getDefaultDisplayRange(dataType) {
+  switch (dataType) {
+    case 1: return { min: 0, max: 255 };
+    case 4:
+    case 5: return { min: 0, max: 1 };
+    case 2:
+    case 12: return { min: 0, max: 65535 };
+    default: return { min: 0, max: 65535 };
+  }
 }
