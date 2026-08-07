@@ -11,6 +11,7 @@ const FileUpload = ({ onDataReady }) => {
   const [wavelengthUnit, setWavelengthUnit] = useState('nm');
   const [pendingFileData, setPendingFileData] = useState(null);
   const [structuredFile, setStructuredFile] = useState(null);
+  const [pendingHdrFile, setPendingHdrFile] = useState(null);
 
   const handleFileInputChange = (e) => {
     const files = Array.from(e.target.files);
@@ -48,9 +49,56 @@ const FileUpload = ({ onDataReady }) => {
       alert(`Some files were not accepted: ${rejectedNames}\n\nAllowed files:\n- Structured: .h5, .hdf5, .nc, .npy, .mat\n- GeoTIFF: .tif, .tiff\n- ENVI: .hdr (header), .dat/.bsq/.bil/.bip (binary), or no extension (binary)`);
     }
     
-    if (validFiles.length > 0) {
-      processFiles(validFiles);
+    if (validFiles.length === 0) return;
+
+    // Only a .hdr: ask for the matching data file via an in-page picker
+    // (programmatic pickers often fail after async work / lost user gesture).
+    const onlyHdr =
+      validFiles.length === 1 &&
+      validFiles[0].name.toLowerCase().endsWith('.hdr');
+    if (onlyHdr) {
+      setPendingHdrFile(validFiles[0]);
+      e.target.value = '';
+      return;
     }
+
+    setPendingHdrFile(null);
+    processFiles(validFiles);
+  };
+
+  const handleCompanionDataSelected = (e) => {
+    const companion = e.target.files?.[0];
+    if (!companion || !pendingHdrFile) return;
+
+    const headerBaseName = pendingHdrFile.name.replace(/\.[^/.]+$/, '');
+    const companionBase = companion.name.replace(/\.[^/.]+$/, '');
+    const lower = companion.name.toLowerCase();
+    const isData =
+      lower.endsWith('.dat') ||
+      lower.endsWith('.bsq') ||
+      lower.endsWith('.bil') ||
+      lower.endsWith('.bip') ||
+      !lower.includes('.');
+
+    if (!isData) {
+      alert(`Please select the ENVI data file for ${headerBaseName}.hdr (.dat/.bil/.bip/.bsq).`);
+      e.target.value = '';
+      return;
+    }
+
+    if (companionBase !== headerBaseName) {
+      const proceed = window.confirm(
+        `Selected "${companion.name}" does not match header basename "${headerBaseName}". Use it anyway?`
+      );
+      if (!proceed) {
+        e.target.value = '';
+        return;
+      }
+    }
+
+    const hdr = pendingHdrFile;
+    setPendingHdrFile(null);
+    processFiles([hdr, companion]);
   };
 
   const processFiles = async (files) => {
@@ -310,7 +358,10 @@ const FileUpload = ({ onDataReady }) => {
     }
 
     if (!dataFile) {
-      throw new Error('Could not find data file. Upload both header and data files.');
+      throw new Error(
+        `Could not find data file for ${headerFile.name}. ` +
+        `Upload the matching .dat/.bil/.bip/.bsq with the same name, or select both files together.`
+      );
     }
 
     console.log(`Processing ENVI header: ${headerFile.name}`);
@@ -335,6 +386,8 @@ const FileUpload = ({ onDataReady }) => {
     // Check wavelengths and potentially show input dialog
     checkWavelengthsAndProceed(fileData);
   };
+
+  // Companion data-file prompting is handled via pendingHdrFile UI above.
 
   // Handler for structured file uploads
   const handleStructuredFileProcessed = (processedData) => {
@@ -384,14 +437,40 @@ const FileUpload = ({ onDataReady }) => {
           onCancel={handleStructuredCancel}
         />
       ) : (
-        <div className="relative">
-          <input
-            type="file"
-            multiple
-            onChange={(e) => handleFileInputChange(e)}
-            disabled={processing || showWavelengthInput}
-            className="w-full text-xs"
-          />
+        <div className="relative space-y-2">
+          {pendingHdrFile ? (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded text-xs space-y-2">
+              <div className="font-medium text-amber-900">
+                Header selected: {pendingHdrFile.name}
+              </div>
+              <div className="text-amber-800">
+                Now choose the matching data file with the same name
+                ({pendingHdrFile.name.replace(/\.hdr$/i, '')}.dat / .bil / .bip / .bsq):
+              </div>
+              <input
+                type="file"
+                accept=".dat,.bsq,.bil,.bip"
+                onChange={handleCompanionDataSelected}
+                disabled={processing || showWavelengthInput}
+                className="w-full text-xs"
+              />
+              <button
+                type="button"
+                className="text-amber-700 underline"
+                onClick={() => setPendingHdrFile(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <input
+              type="file"
+              multiple
+              onChange={(e) => handleFileInputChange(e)}
+              disabled={processing || showWavelengthInput}
+              className="w-full text-xs"
+            />
+          )}
           
           {processing && (
             <div className="absolute inset-0 bg-blue-100 bg-opacity-90 flex items-center justify-center rounded">

@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { parseSpecificBands, extractPixelSpectrum } from '../utils/parseHyperspectral';
+import { parseSpecificBands, extractPixelSpectrum, extractRegionAverageSpectrum } from '../utils/parseHyperspectral';
 import { parseGeoTIFFBands, extractGeoTIFFPixelSpectrum } from '../utils/parseGeoTIFF';
 import { parseHDF5Bands, extractHDF5PixelSpectrum } from '../utils/parseHDF5';
-import { loadStructuredBands, extractStructuredPixelSpectrum } from '../utils/processStructuredData';
+import { loadStructuredBands, extractStructuredPixelSpectrum, extractStructuredRegionAverageSpectrum } from '../utils/processStructuredData';
 import { loadMatSpecificBands, extractMatPixelSpectrum } from '../utils/parseMAT';
 import { isValidPixelValue, getDefaultDisplayRange } from '../utils/dataValidation';
 import { useSharedSpectral } from '../utils/sharedSpectralContent';
@@ -223,6 +223,9 @@ const ImageRenderer = ({
 
   // Scroll zoom toggle state
   const [scrollZoomEnabled, setScrollZoomEnabled] = useState(false);
+  // Rectangle average-spectrum tool (click two opposite corners)
+  const [rectSelectEnabled, setRectSelectEnabled] = useState(false);
+  const [pendingRectCorner, setPendingRectCorner] = useState(null);
 
   // Close color picker when clicking outside
   useEffect(() => {
@@ -554,7 +557,7 @@ const ImageRenderer = ({
     }
   }, [currentBandData, metadata, bands, normalizationSettings]);
 
-  // Draw pixel borders on overlay canvas
+  // Draw pixel borders / region rectangles on overlay canvas
   useEffect(() => {
     if (!overlayCanvasRef.current || !metadata) return;
     
@@ -564,6 +567,21 @@ const ImageRenderer = ({
     ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
     
     spectralDataArray.forEach((specData) => {
+      if (specData.region) {
+        const { x1, y1, x2, y2 } = specData.region;
+        const left = Math.min(x1, x2);
+        const top = Math.min(y1, y2);
+        const width = Math.abs(x2 - x1) + 1;
+        const height = Math.abs(y2 - y1) + 1;
+        ctx.strokeStyle = specData.color;
+        ctx.lineWidth = Math.max(1, Math.round(Math.min(metadata.samples, metadata.lines) / 400));
+        ctx.strokeRect(left, top, width, height);
+        ctx.fillStyle = specData.color;
+        ctx.fillRect(x1 - 1, y1 - 1, 3, 3);
+        ctx.fillRect(x2 - 1, y2 - 1, 3, 3);
+        return;
+      }
+
       const { x, y } = specData.position;
       ctx.fillStyle = specData.color;
       
@@ -580,7 +598,51 @@ const ImageRenderer = ({
         }
       }
     });
-  }, [spectralDataArray, metadata]);
+
+    if (pendingRectCorner) {
+      ctx.fillStyle = '#2563eb';
+      ctx.fillRect(pendingRectCorner.x - 2, pendingRectCorner.y - 2, 5, 5);
+    }
+  }, [spectralDataArray, metadata, pendingRectCorner]);
+
+  const extractSpectrumAtPixel = useCallback(async (x, y) => {
+    if ((fileType === 'matlab' || metadata.isMatFile) && metadata.matVarInfo) {
+      return extractMatPixelSpectrum(dataFile, metadata.matVarInfo, x, y, wavelengthData);
+    }
+    if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
+      return extractStructuredPixelSpectrum(reflectanceData, metadata, wavelengthData, x, y);
+    }
+    if (fileType === 'geotiff') {
+      return extractGeoTIFFPixelSpectrum(dataFile, metadata, x, y);
+    }
+    if (fileType === 'hdf5') {
+      return extractHDF5PixelSpectrum(dataFile, metadata, x, y);
+    }
+    return extractPixelSpectrum(dataFile, metadata, x, y);
+  }, [dataFile, metadata, fileType, isStructured, wavelengthData, reflectanceData]);
+
+  const averageSpectra = (spectra) => {
+    if (!spectra.length) return [];
+    const bandCount = spectra[0].length;
+    const averaged = [];
+    for (let b = 0; b < bandCount; b++) {
+      let sum = 0;
+      let count = 0;
+      for (const spectrum of spectra) {
+        const value = spectrum[b]?.value;
+        if (Number.isFinite(value)) {
+          sum += value;
+          count += 1;
+        }
+      }
+      averaged.push({
+        band: spectra[0][b].band,
+        wavelength: spectra[0][b].wavelength,
+        value: count > 0 ? sum / count : 0,
+      });
+    }
+    return averaged;
+  };
 
   const handlePixelClick = useCallback(async (event) => {
     if (!dataFile || !metadata || !canvasRef.current || hasDragged) return;
@@ -592,24 +654,112 @@ const ImageRenderer = ({
     }
 
     try {
-      console.log(`Extracting spectrum for pixel (${x}, ${y})`);
-      
-      let pixelSpectrum;
-      if ((fileType === 'matlab' || metadata.isMatFile) && metadata.matVarInfo) {
-        pixelSpectrum = await extractMatPixelSpectrum(dataFile, metadata.matVarInfo, x, y, wavelengthData);
-      } else if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
-        pixelSpectrum = await extractStructuredPixelSpectrum(reflectanceData, metadata, wavelengthData, x, y);
-      } else if (fileType === 'geotiff') {
-        pixelSpectrum = await extractGeoTIFFPixelSpectrum(dataFile, metadata, x, y);
-      } else if (fileType === 'hdf5') {
-        pixelSpectrum = await extractHDF5PixelSpectrum(dataFile, metadata, x, y);
-      } else {
-        pixelSpectrum = await extractPixelSpectrum(dataFile, metadata, x, y);
+      if (rectSelectEnabled) {
+        if (!pendingRectCorner) {
+          setPendingRectCorner({ x, y });
+          console.log(`Rectangle corner 1 set at (${x}, ${y})`);
+          return;
+        }
+
+        const x1 = pendingRectCorner.x;
+        const y1 = pendingRectCorner.y;
+        const x2 = x;
+        const y2 = y;
+        setPendingRectCorner(null);
+
+        const left = Math.min(x1, x2);
+        const right = Math.max(x1, x2);
+        const top = Math.min(y1, y2);
+        const bottom = Math.max(y1, y2);
+
+        console.log(`Averaging rectangle (${x1},${y1})→(${x2},${y2})`);
+
+        let averagedSpectrum;
+        if ((fileType === 'matlab' || metadata.isMatFile) && metadata.matVarInfo) {
+          // MAT path still samples pixels; keep stride modest.
+          const regionWidth = right - left + 1;
+          const regionHeight = bottom - top + 1;
+          const stride = Math.max(1, Math.ceil(Math.sqrt((regionWidth * regionHeight) / 100)));
+          const sampledSpectra = [];
+          for (let py = top; py <= bottom; py += stride) {
+            for (let px = left; px <= right; px += stride) {
+              sampledSpectra.push(await extractMatPixelSpectrum(dataFile, metadata.matVarInfo, px, py, wavelengthData));
+            }
+          }
+          averagedSpectrum = averageSpectra(sampledSpectra);
+        } else if (fileType === 'netcdf' || fileType === 'structured' || isStructured) {
+          averagedSpectrum = extractStructuredRegionAverageSpectrum(
+            reflectanceData,
+            metadata,
+            wavelengthData,
+            x1,
+            y1,
+            x2,
+            y2
+          );
+        } else if (fileType === 'geotiff') {
+          const regionWidth = right - left + 1;
+          const regionHeight = bottom - top + 1;
+          const stride = Math.max(1, Math.ceil(Math.sqrt((regionWidth * regionHeight) / 100)));
+          const sampledSpectra = [];
+          for (let py = top; py <= bottom; py += stride) {
+            for (let px = left; px <= right; px += stride) {
+              sampledSpectra.push(await extractGeoTIFFPixelSpectrum(dataFile, metadata, px, py));
+            }
+          }
+          averagedSpectrum = averageSpectra(sampledSpectra);
+        } else if (fileType === 'hdf5') {
+          const regionWidth = right - left + 1;
+          const regionHeight = bottom - top + 1;
+          const stride = Math.max(1, Math.ceil(Math.sqrt((regionWidth * regionHeight) / 100)));
+          const sampledSpectra = [];
+          for (let py = top; py <= bottom; py += stride) {
+            for (let px = left; px <= right; px += stride) {
+              sampledSpectra.push(await extractHDF5PixelSpectrum(dataFile, metadata, px, py));
+            }
+          }
+          averagedSpectrum = averageSpectra(sampledSpectra);
+        } else {
+          averagedSpectrum = await extractRegionAverageSpectrum(dataFile, metadata, x1, y1, x2, y2);
+        }
+
+        if (!averagedSpectrum?.length) {
+          alert('Could not extract spectra from the selected rectangle.');
+          return;
+        }
+
+        const randomColor = `rgb(${Math.floor(Math.random() * 200)}, ${Math.floor(Math.random() * 200)}, ${Math.floor(Math.random() * 200)})`;
+        const newSpectralData = {
+          spectrum: averagedSpectrum,
+          position: {
+            x: Math.round((left + right) / 2),
+            y: Math.round((top + bottom) / 2),
+          },
+          region: { x1, y1, x2, y2 },
+          color: randomColor,
+          name: `Region (${x1}, ${y1}) → (${x2}, ${y2})`,
+          imageSource: enableSharedSpectral ? (isMainSpectralDisplay ? 'img 1' : 'img 2') : null,
+          metadata: metadata,
+        };
+
+        if (enableSharedSpectral) {
+          sharedContext.addSpectralData(newSpectralData);
+        } else {
+          setLocalSpectralData(prevArray => [...prevArray, newSpectralData]);
+          setLocalShowSpectral(true);
+        }
+        return;
       }
 
-      const validValues = pixelSpectrum.filter(point => point.value > 0);
+      console.log(`Extracting spectrum for pixel (${x}, ${y})`);
+      
+      const pixelSpectrum = await extractSpectrumAtPixel(x, y);
 
-      if (validValues.length === 0 || validValues.length < pixelSpectrum.length * 0.1) {
+      const finiteValues = pixelSpectrum.filter(point => Number.isFinite(point.value));
+      const positiveValues = finiteValues.filter(point => point.value > 0);
+      const usefulValues = positiveValues.length > 0 ? positiveValues : finiteValues;
+
+      if (usefulValues.length === 0 || usefulValues.length < pixelSpectrum.length * 0.1) {
         console.log(`Pixel (${x}, ${y}) has no valid spectral data - ignoring`);
         return;
       }
@@ -635,7 +785,22 @@ const ImageRenderer = ({
       console.error('Error extracting pixel spectrum:', error);
       alert('Failed to extract spectral data: ' + error.message);
     }
-  }, [dataFile, metadata, enableSharedSpectral, sharedContext, displayToImageCoords, hasDragged, isMainSpectralDisplay]);
+  }, [
+    dataFile,
+    metadata,
+    enableSharedSpectral,
+    sharedContext,
+    displayToImageCoords,
+    hasDragged,
+    isMainSpectralDisplay,
+    rectSelectEnabled,
+    pendingRectCorner,
+    extractSpectrumAtPixel,
+    fileType,
+    isStructured,
+    wavelengthData,
+    reflectanceData,
+  ]);
 
   // Handle zoom with mouse wheel
   const handleWheel = useCallback((event) => {
@@ -944,8 +1109,20 @@ const ImageRenderer = ({
       });
     });
 
-    const minValue = Math.max(0, spectrumMin * 0.9);
-    const maxValue = spectrumMax * 1.1;
+    // Keep the real float range visible; only pad slightly around data.
+    const span = Math.max(spectrumMax - spectrumMin, Number.EPSILON);
+    const minValue = spectrumMin - span * 0.05;
+    const maxValue = spectrumMax + span * 0.05;
+
+    const formatSpectralTick = (value) => {
+      const range = Math.abs(maxValue - minValue);
+      if (!Number.isFinite(value)) return '—';
+      if (range >= 50) return String(Math.round(value));
+      if (range >= 5) return value.toFixed(1);
+      if (range >= 0.5) return value.toFixed(2);
+      if (range >= 0.05) return value.toFixed(3);
+      return value.toPrecision(3);
+    };
 
     // Calculate global wavelength range from all images with unit conversion
     let globalMinWavelength = Infinity;
@@ -1165,11 +1342,11 @@ const ImageRenderer = ({
     const yTicks = [];
 
     for (let i = 0; i < yTickCount; i++) {
-      const value = 0 + (i / (yTickCount - 1)) * (maxValue - minValue);
+      const value = minValue + (i / (yTickCount - 1)) * (maxValue - minValue);
       const y = paddingY + graphHeight - (i / (yTickCount - 1)) * graphHeight;
       yTicks.push({
         y,
-        value: Math.round(value)
+        value: formatSpectralTick(value)
       });
     }
 
@@ -1773,7 +1950,7 @@ const ImageRenderer = ({
                           {specData.name}
                           {specData.hoverPoint && (
                             <span className="text-gray-500 ml-1">
-                              - {Math.round(specData.hoverPoint.value)}
+                              - {formatSpectralTick(specData.hoverPoint.value)}
                             </span>
                           )}
                         </span>
@@ -1962,17 +2139,41 @@ const ImageRenderer = ({
       <div className="mb-2 p-2 bg-gray-50 rounded">
         <div className="flex items-center justify-between mb-1">
           <h4 className="font-medium text-xs">Enhancement</h4>
-          <button
-            onClick={() => setScrollZoomEnabled(!scrollZoomEnabled)}
-            className={`text-xs px-2 py-1 rounded border ${
-              scrollZoomEnabled 
-                ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600' 
-                : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
-            }`}
-            title={scrollZoomEnabled ? 'Scroll to zoom (enabled)' : 'Scroll to zoom (disabled)'}
-          >
-            🔍
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => {
+                setRectSelectEnabled((enabled) => {
+                  if (enabled) setPendingRectCorner(null);
+                  return !enabled;
+                });
+              }}
+              className={`text-xs px-2 py-1 rounded border ${
+                rectSelectEnabled
+                  ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600'
+                  : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+              }`}
+              title={
+                rectSelectEnabled
+                  ? (pendingRectCorner
+                    ? 'Rectangle mode: click opposite corner'
+                    : 'Rectangle mode: click first corner')
+                  : 'Select rectangle for average spectrum'
+              }
+            >
+              ▢
+            </button>
+            <button
+              onClick={() => setScrollZoomEnabled(!scrollZoomEnabled)}
+              className={`text-xs px-2 py-1 rounded border ${
+                scrollZoomEnabled 
+                  ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600' 
+                  : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+              }`}
+              title={scrollZoomEnabled ? 'Scroll to zoom (enabled)' : 'Scroll to zoom (disabled)'}
+            >
+              🔍
+            </button>
+          </div>
         </div>
         <div className="grid grid-cols-3 gap-1">
           <div>
@@ -2034,6 +2235,11 @@ const ImageRenderer = ({
       {/* Zoom info */}
       <div className="mb-2 text-xs text-gray-600">
         Zoom: {zoom.toFixed(1)}x | {scrollZoomEnabled ? 'Mouse wheel to zoom' : 'Click scroll button to enable zoom'}{zoom > 1 ? ', drag to pan' : ''}
+        {rectSelectEnabled
+          ? (pendingRectCorner
+            ? ' | Rectangle: click opposite corner'
+            : ' | Rectangle: click first corner')
+          : ''}
       </div>
 
       {/* Image container with zoom and pan */}

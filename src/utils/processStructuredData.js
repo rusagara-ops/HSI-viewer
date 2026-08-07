@@ -193,3 +193,55 @@ export function extractStructuredPixelSpectrum(reflectanceData, metadata, wavele
 
   return spectrum;
 }
+
+export function extractStructuredRegionAverageSpectrum(
+  reflectanceData,
+  metadata,
+  wavelengthData,
+  x1,
+  y1,
+  x2,
+  y2
+) {
+  const { samples, lines, bands } = metadata;
+  const data = ArrayBuffer.isView(reflectanceData.data)
+    ? reflectanceData.data
+    : Float64Array.from(reflectanceData.data || []);
+
+  const left = Math.max(0, Math.min(x1, x2));
+  const right = Math.min(samples - 1, Math.max(x1, x2));
+  const top = Math.max(0, Math.min(y1, y2));
+  const bottom = Math.min(lines - 1, Math.max(y1, y2));
+  const regionWidth = right - left + 1;
+  const regionHeight = bottom - top + 1;
+  const totalPixels = regionWidth * regionHeight;
+  const stride = Math.max(1, Math.ceil(Math.sqrt(totalPixels / 2500)));
+
+  const bandAxis = resolveLayoutBandAxis(metadata);
+  const transposeSpatial = metadata.isMat73 || metadata.transposeSpatial;
+  const sums = new Float64Array(bands);
+  let count = 0;
+
+  for (let y = top; y <= bottom; y += stride) {
+    for (let x = left; x <= right; x += stride) {
+      const sourceX = transposeSpatial ? y : x;
+      const sourceY = transposeSpatial ? x : y;
+      for (let band = 0; band < bands; band++) {
+        const index = structuredDataIndex(metadata, bandAxis, band, sourceY, sourceX);
+        const value = data[index];
+        if (Number.isFinite(value)) sums[band] += value;
+      }
+      count += 1;
+    }
+  }
+
+  const spectrum = [];
+  for (let band = 0; band < bands; band++) {
+    spectrum.push({
+      band: band + 1,
+      wavelength: wavelengthData?.values?.[band] ?? band + 1,
+      value: count > 0 ? sums[band] / count : 0,
+    });
+  }
+  return spectrum;
+}

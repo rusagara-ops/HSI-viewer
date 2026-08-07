@@ -455,3 +455,103 @@ const rawPixelData = createEndianAwareTypedArray(pixelBuffer, isBigEndian, dataT
 
   return spectrum;
 }
+
+/**
+ * Average spectrum over a rectangular region.
+ * Reads each band in contiguous line chunks (much faster than per-pixel seeks).
+ */
+export async function extractRegionAverageSpectrum(dataFile, metadata, x1, y1, x2, y2) {
+  const { samples, lines, bands, interleave, isBigEndian, dataType } = metadata;
+  const bytesPerSample = getEnviBytesPerSample(dataType);
+  const headerOffset = metadata.headerOffset || 0;
+  const wavelengthData = metadata.wavelengthValues || [];
+
+  const left = Math.max(0, Math.min(x1, x2));
+  const right = Math.min(samples - 1, Math.max(x1, x2));
+  const top = Math.max(0, Math.min(y1, y2));
+  const bottom = Math.min(lines - 1, Math.max(y1, y2));
+  const regionWidth = right - left + 1;
+  const regionHeight = bottom - top + 1;
+  if (regionWidth <= 0 || regionHeight <= 0) {
+    throw new Error('Empty rectangle region');
+  }
+
+  const totalPixels = regionWidth * regionHeight;
+  // Cap samples for very large regions while keeping spatial coverage.
+  const maxSamples = 2500;
+  const stride = Math.max(1, Math.ceil(Math.sqrt(totalPixels / maxSamples)));
+  const interleaveLower = (interleave || 'bsq').toLowerCase();
+  const spectrum = [];
+
+  if (interleaveLower === 'bip') {
+    const sums = new Float64Array(bands);
+    let count = 0;
+    for (let y = top; y <= bottom; y += stride) {
+      for (let x = left; x <= right; x += stride) {
+        const pixelStart =
+          headerOffset + (y * samples * bands + x * bands) * bytesPerSample;
+        const buffer = await readFileBytes(dataFile, pixelStart, bands * bytesPerSample);
+        const values = createEndianAwareTypedArray(buffer, isBigEndian, dataType);
+        for (let band = 0; band < bands; band++) {
+          const value = Number(values[band]);
+          if (Number.isFinite(value)) sums[band] += value;
+        }
+        count += 1;
+      }
+    }
+    for (let band = 0; band < bands; band++) {
+      spectrum.push({
+        band: band + 1,
+        wavelength: wavelengthData[band] || band + 1,
+        value: count > 0 ? sums[band] / count : 0,
+      });
+    }
+    return spectrum;
+  }
+
+  for (let band = 0; band < bands; band++) {
+    let sum = 0;
+    let count = 0;
+
+    if (interleaveLower === 'bsq') {
+      const bandOffset = headerOffset + band * samples * lines * bytesPerSample;
+      for (let y = top; y <= bottom; y += stride) {
+        const rowStart = bandOffset + (y * samples + left) * bytesPerSample;
+        const rowBytes = regionWidth * bytesPerSample;
+        const buffer = await readFileBytes(dataFile, rowStart, rowBytes);
+        const values = createEndianAwareTypedArray(buffer, isBigEndian, dataType);
+        for (let i = 0; i < regionWidth; i += stride) {
+          const value = Number(values[i]);
+          if (Number.isFinite(value)) {
+            sum += value;
+            count += 1;
+          }
+        }
+      }
+    } else {
+      // BIL
+      for (let y = top; y <= bottom; y += stride) {
+        const rowBandStart =
+          headerOffset + (y * samples * bands + band * samples + left) * bytesPerSample;
+        const rowBytes = regionWidth * bytesPerSample;
+        const buffer = await readFileBytes(dataFile, rowBandStart, rowBytes);
+        const values = createEndianAwareTypedArray(buffer, isBigEndian, dataType);
+        for (let i = 0; i < regionWidth; i += stride) {
+          const value = Number(values[i]);
+          if (Number.isFinite(value)) {
+            sum += value;
+            count += 1;
+          }
+        }
+      }
+    }
+
+    spectrum.push({
+      band: band + 1,
+      wavelength: wavelengthData[band] || band + 1,
+      value: count > 0 ? sum / count : 0,
+    });
+  }
+
+  return spectrum;
+}
