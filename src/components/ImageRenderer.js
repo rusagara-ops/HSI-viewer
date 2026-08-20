@@ -226,6 +226,23 @@ const ImageRenderer = ({
   // Rectangle average-spectrum tool (click two opposite corners)
   const [rectSelectEnabled, setRectSelectEnabled] = useState(false);
   const [pendingRectCorner, setPendingRectCorner] = useState(null);
+  // Polygon average-spectrum tool (click vertices, double-click to close)
+  const [polySelectEnabled, setPolySelectEnabled] = useState(false);
+  const [pendingPolygonVertices, setPendingPolygonVertices] = useState([]);
+  const pendingPolygonVerticesRef = useRef([]);
+  const suppressSpectralOutsideClickRef = useRef(false);
+
+  useEffect(() => {
+    pendingPolygonVerticesRef.current = pendingPolygonVertices;
+  }, [pendingPolygonVertices]);
+
+  const setPendingPolygonVerticesSync = useCallback((updater) => {
+    setPendingPolygonVertices((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      pendingPolygonVerticesRef.current = next;
+      return next;
+    });
+  }, []);
 
   // Close color picker when clicking outside
   useEffect(() => {
@@ -557,7 +574,7 @@ const ImageRenderer = ({
     }
   }, [currentBandData, metadata, bands, normalizationSettings]);
 
-  // Draw pixel borders / region rectangles on overlay canvas
+  // Draw pixel borders / region rectangles / polygons on overlay canvas
   useEffect(() => {
     if (!overlayCanvasRef.current || !metadata) return;
     
@@ -565,9 +582,58 @@ const ImageRenderer = ({
     const ctx = overlayCanvas.getContext('2d');
     
     ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+
+    const drawPolygon = (vertices, color, closePath = true) => {
+      if (!vertices?.length) return;
+
+      // Keep edges visible when the overlay is scaled down on large images.
+      const minDim = Math.min(metadata.samples, metadata.lines);
+      const displayScale = Math.max(
+        overlayCanvas.getBoundingClientRect().width / Math.max(overlayCanvas.width, 1),
+        0.01
+      );
+      const lineWidth = Math.max(4, Math.round(minDim / 120), Math.round(3 / displayScale));
+      const vertexSize = Math.max(6, Math.round(lineWidth * 1.4));
+
+      const strokePath = () => {
+        ctx.beginPath();
+        ctx.moveTo(vertices[0].x + 0.5, vertices[0].y + 0.5);
+        for (let i = 1; i < vertices.length; i++) {
+          ctx.lineTo(vertices[i].x + 0.5, vertices[i].y + 0.5);
+        }
+        if (closePath && vertices.length >= 3) ctx.closePath();
+      };
+
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Dark halo so edges stay readable on bright or dark imagery
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = lineWidth + Math.max(2, Math.round(lineWidth * 0.45));
+      strokePath();
+      ctx.stroke();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      strokePath();
+      ctx.stroke();
+
+      vertices.forEach((vertex) => {
+        const half = vertexSize / 2;
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(vertex.x - half - 1, vertex.y - half - 1, vertexSize + 2, vertexSize + 2);
+        ctx.fillStyle = color;
+        ctx.fillRect(vertex.x - half, vertex.y - half, vertexSize, vertexSize);
+      });
+    };
     
     spectralDataArray.forEach((specData) => {
-      if (specData.region) {
+      if (specData.region?.vertices?.length) {
+        drawPolygon(specData.region.vertices, specData.color, true);
+        return;
+      }
+
+      if (specData.region && Number.isFinite(specData.region.x1)) {
         const { x1, y1, x2, y2 } = specData.region;
         const left = Math.min(x1, x2);
         const top = Math.min(y1, y2);
@@ -603,7 +669,27 @@ const ImageRenderer = ({
       ctx.fillStyle = '#2563eb';
       ctx.fillRect(pendingRectCorner.x - 2, pendingRectCorner.y - 2, 5, 5);
     }
-  }, [spectralDataArray, metadata, pendingRectCorner]);
+
+    if (pendingPolygonVertices.length) {
+      // High-contrast pending stroke (yellow on black halo) while drawing
+      drawPolygon(pendingPolygonVertices, '#facc15', false);
+    }
+  }, [spectralDataArray, metadata, pendingRectCorner, pendingPolygonVertices]);
+
+  const pointInPolygon = (x, y, vertices) => {
+    let inside = false;
+    for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
+      const xi = vertices[i].x;
+      const yi = vertices[i].y;
+      const xj = vertices[j].x;
+      const yj = vertices[j].y;
+      const intersect =
+        ((yi > y) !== (yj > y)) &&
+        (x < ((xj - xi) * (y - yi)) / ((yj - yi) || Number.EPSILON) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
 
   const extractSpectrumAtPixel = useCallback(async (x, y) => {
     if ((fileType === 'matlab' || metadata.isMatFile) && metadata.matVarInfo) {
@@ -644,6 +730,104 @@ const ImageRenderer = ({
     return averaged;
   };
 
+  const averagePolygonSpectrum = useCallback(async (vertices) => {
+    const xs = vertices.map((v) => v.x);
+    const ys = vertices.map((v) => v.y);
+    const left = Math.max(0, Math.min(...xs));
+    const right = Math.min(metadata.samples - 1, Math.max(...xs));
+    const top = Math.max(0, Math.min(...ys));
+    const bottom = Math.min(metadata.lines - 1, Math.max(...ys));
+    const area = (right - left + 1) * (bottom - top + 1);
+    const stride = Math.max(1, Math.ceil(Math.sqrt(area / 400)));
+    const samplePoints = [];
+
+    for (let py = top; py <= bottom; py += stride) {
+      for (let px = left; px <= right; px += stride) {
+        if (!pointInPolygon(px + 0.5, py + 0.5, vertices)) continue;
+        samplePoints.push({ px, py });
+      }
+    }
+
+    const sampledSpectra = [];
+    const batchSize = 24;
+    for (let i = 0; i < samplePoints.length; i += batchSize) {
+      const batch = samplePoints.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map(async ({ px, py }) => {
+          try {
+            return await extractSpectrumAtPixel(px, py);
+          } catch (err) {
+            console.warn(`Skipping polygon pixel (${px}, ${py}):`, err.message);
+            return null;
+          }
+        })
+      );
+      results.forEach((spectrum) => {
+        if (spectrum) sampledSpectra.push(spectrum);
+      });
+    }
+
+    return averageSpectra(sampledSpectra);
+  }, [metadata, extractSpectrumAtPixel]);
+
+  const finishPolygonSelection = useCallback(async (vertices) => {
+    if (!vertices || vertices.length < 3) {
+      alert('A polygon needs at least 3 points. Keep clicking to add vertices, then double-click to finish.');
+      return;
+    }
+
+    // Keep the spectral panel open while averaging; Done lives outside the canvas
+    // and would otherwise close an already-open graph via the outside-click handler.
+    suppressSpectralOutsideClickRef.current = true;
+    setShowSpectralGraph(true);
+    setPendingPolygonVerticesSync([]);
+
+    console.log(`Averaging polygon with ${vertices.length} vertices`);
+    try {
+      const averagedSpectrum = await averagePolygonSpectrum(vertices);
+      if (!averagedSpectrum?.length) {
+        alert('Could not extract spectra from the selected polygon.');
+        return;
+      }
+
+      const xs = vertices.map((v) => v.x);
+      const ys = vertices.map((v) => v.y);
+      const randomColor = `rgb(${Math.floor(Math.random() * 200)}, ${Math.floor(Math.random() * 200)}, ${Math.floor(Math.random() * 200)})`;
+      const newSpectralData = {
+        spectrum: averagedSpectrum,
+        position: {
+          x: Math.round(xs.reduce((a, b) => a + b, 0) / xs.length),
+          y: Math.round(ys.reduce((a, b) => a + b, 0) / ys.length),
+        },
+        region: { type: 'polygon', vertices: vertices.map((v) => ({ ...v })) },
+        color: randomColor,
+        name: `Polygon (${vertices.length} pts)`,
+        imageSource: enableSharedSpectral ? (isMainSpectralDisplay ? 'img 1' : 'img 2') : null,
+        metadata,
+      };
+
+      if (enableSharedSpectral) {
+        sharedContext.addSpectralData(newSpectralData);
+      } else {
+        setLocalSpectralData((prevArray) => [...prevArray, newSpectralData]);
+      }
+      setShowSpectralGraph(true);
+    } finally {
+      // Allow the originating click to finish bubbling before re-enabling dismiss-on-outside-click
+      setTimeout(() => {
+        suppressSpectralOutsideClickRef.current = false;
+      }, 0);
+    }
+  }, [
+    averagePolygonSpectrum,
+    enableSharedSpectral,
+    sharedContext,
+    isMainSpectralDisplay,
+    metadata,
+    setShowSpectralGraph,
+    setPendingPolygonVerticesSync,
+  ]);
+
   const handlePixelClick = useCallback(async (event) => {
     if (!dataFile || !metadata || !canvasRef.current || hasDragged) return;
 
@@ -654,6 +838,12 @@ const ImageRenderer = ({
     }
 
     try {
+      if (polySelectEnabled) {
+        setPendingPolygonVerticesSync((prev) => [...prev, { x, y }]);
+        console.log(`Polygon vertex added at (${x}, ${y})`);
+        return;
+      }
+
       if (rectSelectEnabled) {
         if (!pendingRectCorner) {
           setPendingRectCorner({ x, y });
@@ -795,11 +985,13 @@ const ImageRenderer = ({
     isMainSpectralDisplay,
     rectSelectEnabled,
     pendingRectCorner,
+    polySelectEnabled,
     extractSpectrumAtPixel,
     fileType,
     isStructured,
     wavelengthData,
     reflectanceData,
+    setPendingPolygonVerticesSync,
   ]);
 
   // Handle zoom with mouse wheel
@@ -907,21 +1099,42 @@ const ImageRenderer = ({
         return;
       }
 
-      const redValue = currentBandData[0]?.[y]?.[x] || 0;
-      const greenValue = currentBandData[1]?.[y]?.[x] || 0;
-      const blueValue = currentBandData[2]?.[y]?.[x] || 0;
+      // In polygon mode allow picking even if RGB stretch marks a pixel "invalid"
+      if (!polySelectEnabled) {
+        const redValue = currentBandData[0]?.[y]?.[x] || 0;
+        const greenValue = currentBandData[1]?.[y]?.[x] || 0;
+        const blueValue = currentBandData[2]?.[y]?.[x] || 0;
 
-      if (!isValidPixelValue(redValue, metadata) || 
-        !isValidPixelValue(greenValue, metadata) || 
-        !isValidPixelValue(blueValue, metadata)) {
-        console.log(`Clicked on pixel (${x}, ${y}) with invalid values - ignoring`);
-        return;
+        if (!isValidPixelValue(redValue, metadata) || 
+          !isValidPixelValue(greenValue, metadata) || 
+          !isValidPixelValue(blueValue, metadata)) {
+          console.log(`Clicked on pixel (${x}, ${y}) with invalid values - ignoring`);
+          return;
+        }
       }
 
       await handlePixelClick(event);
     };
 
+    const handleCanvasDoubleClick = async (event) => {
+      if (!polySelectEnabled || hasDragged) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      let vertices = [...pendingPolygonVerticesRef.current];
+      // Double-click also fires a click, which usually duplicates the last vertex.
+      if (vertices.length >= 2) {
+        const a = vertices[vertices.length - 1];
+        const b = vertices[vertices.length - 2];
+        if (a.x === b.x && a.y === b.y) {
+          vertices = vertices.slice(0, -1);
+        }
+      }
+      await finishPolygonSelection(vertices);
+    };
+
     container.addEventListener('click', handleCanvasClick);
+    container.addEventListener('dblclick', handleCanvasDoubleClick);
     container.addEventListener('wheel', handleWheel, { passive: !scrollZoomEnabled });
     container.addEventListener('mousedown', handleMouseDown);
     container.addEventListener('mousemove', handleMouseMove);
@@ -930,23 +1143,26 @@ const ImageRenderer = ({
 
     return () => {
       container.removeEventListener('click', handleCanvasClick);
+      container.removeEventListener('dblclick', handleCanvasDoubleClick);
       container.removeEventListener('wheel', handleWheel);
       container.removeEventListener('mousedown', handleMouseDown);
       container.removeEventListener('mousemove', handleMouseMove);
       container.removeEventListener('mouseup', handleMouseUp);
       container.removeEventListener('mouseleave', handleMouseUp);
     };
-  }, [handlePixelClick, currentBandData, metadata, handleWheel, handleMouseDown, handleMouseMove, handleMouseUp, scrollZoomEnabled, displayToImageCoords, hasDragged]);
+  }, [handlePixelClick, currentBandData, metadata, handleWheel, handleMouseDown, handleMouseMove, handleMouseUp, scrollZoomEnabled, displayToImageCoords, hasDragged, polySelectEnabled, finishPolygonSelection]);
 
   // Handle clicking outside the graph
   useEffect(() => {
     if (!showSpectralGraph) return;
 
     const handleOutsideClick = (event) => {
+      if (suppressSpectralOutsideClickRef.current) return;
       const isClickOnGraph = event.target.closest('.spectral-graph');
       const isClickOnCanvas = event.target.closest('.image-container');
+      const isClickOnControls = event.target.closest('[data-viewer-controls]');
 
-      if (!isClickOnGraph && !isClickOnCanvas) {
+      if (!isClickOnGraph && !isClickOnCanvas && !isClickOnControls) {
         setShowSpectralGraph(false);
       }
     };
@@ -2136,15 +2352,21 @@ const ImageRenderer = ({
       </div>
 
       {/* Normalization controls */}
-      <div className="mb-2 p-2 bg-gray-50 rounded">
+      <div className="mb-2 p-2 bg-gray-50 rounded" data-viewer-controls>
         <div className="flex items-center justify-between mb-1">
           <h4 className="font-medium text-xs">Enhancement</h4>
           <div className="flex items-center gap-1">
             <button
               onClick={() => {
                 setRectSelectEnabled((enabled) => {
-                  if (enabled) setPendingRectCorner(null);
-                  return !enabled;
+                  const next = !enabled;
+                  if (next) {
+                    setPolySelectEnabled(false);
+                    setPendingPolygonVerticesSync([]);
+                  } else {
+                    setPendingRectCorner(null);
+                  }
+                  return next;
                 });
               }}
               className={`text-xs px-2 py-1 rounded border ${
@@ -2162,6 +2384,45 @@ const ImageRenderer = ({
             >
               ▢
             </button>
+            <button
+              onClick={() => {
+                setPolySelectEnabled((enabled) => {
+                  const next = !enabled;
+                  if (next) {
+                    setRectSelectEnabled(false);
+                    setPendingRectCorner(null);
+                  } else {
+                    setPendingPolygonVerticesSync([]);
+                  }
+                  return next;
+                });
+              }}
+              className={`text-xs px-2 py-1 rounded border ${
+                polySelectEnabled
+                  ? 'bg-blue-500 text-white border-blue-500 hover:bg-blue-600'
+                  : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+              }`}
+              title={
+                polySelectEnabled
+                  ? 'Polygon mode: click vertices, double-click or Done to finish'
+                  : 'Select polygon for average spectrum'
+              }
+            >
+              ⬠
+            </button>
+            {polySelectEnabled && pendingPolygonVertices.length >= 3 && (
+              <button
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  finishPolygonSelection([...pendingPolygonVerticesRef.current]);
+                }}
+                className="text-xs px-2 py-1 rounded border bg-green-500 text-white border-green-500 hover:bg-green-600"
+                title="Finish polygon and plot average spectrum"
+              >
+                Done
+              </button>
+            )}
             <button
               onClick={() => setScrollZoomEnabled(!scrollZoomEnabled)}
               className={`text-xs px-2 py-1 rounded border ${
@@ -2239,6 +2500,9 @@ const ImageRenderer = ({
           ? (pendingRectCorner
             ? ' | Rectangle: click opposite corner'
             : ' | Rectangle: click first corner')
+          : ''}
+        {polySelectEnabled
+          ? ` | Polygon: click vertices (${pendingPolygonVertices.length}), double-click or Done to finish`
           : ''}
       </div>
 
